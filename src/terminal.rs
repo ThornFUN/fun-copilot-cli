@@ -28,7 +28,7 @@ pub struct TerminalSession {
 }
 
 impl TerminalSession {
-    pub fn spawn(directory: &Path) -> Result<Self, String> {
+    pub fn spawn(directory: &Path, hook_addr: Option<&str>) -> Result<Self, String> {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
         let size = PtySize {
             rows: 30,
@@ -47,7 +47,10 @@ impl TerminalSession {
         }
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
-        let colorfgbg = match crate::theme::current_mode() {
+        if let Some(addr) = hook_addr {
+            command.env("FUN_COPILOT_HOOK_ADDR", addr);
+        }
+        let colorfgbg = match effective_terminal_theme() {
             crate::model::ThemeMode::Dark => "15;0",
             crate::model::ThemeMode::Light => "0;15",
         };
@@ -147,7 +150,7 @@ impl TerminalSession {
                 &mut self.query_tail,
                 cursor_pos,
                 &mut self.color_scheme_reporting,
-                crate::theme::current_mode(),
+                effective_terminal_theme(),
             );
             if !replies.is_empty() {
                 for reply in replies {
@@ -739,6 +742,14 @@ pub struct TerminalCellStyle {
     pub underline: bool,
 }
 
+pub fn effective_terminal_theme() -> crate::model::ThemeMode {
+    if crate::theme::is_mobile_mode() {
+        crate::model::ThemeMode::Dark
+    } else {
+        crate::theme::current_mode()
+    }
+}
+
 pub fn terminal_cell_style(
     cell: &vt100::Cell,
     default_foreground: Color32,
@@ -960,7 +971,7 @@ fn indexed_color(index: u8) -> Color32 {
             Color32::from_rgb(16, 138, 158),
             Color32::from_rgb(52, 54, 61),
         ];
-        let palette = match crate::theme::current_mode() {
+        let palette = match effective_terminal_theme() {
             crate::model::ThemeMode::Dark => &DARK_COLORS,
             crate::model::ThemeMode::Light => &LIGHT_COLORS,
         };
@@ -1234,7 +1245,7 @@ mod tests {
     fn interactive_shell_accepts_commands() {
         let directory = std::env::current_dir().expect("working directory should exist");
         let mut terminal =
-            TerminalSession::spawn(Path::new(&directory)).expect("interactive shell should start");
+            TerminalSession::spawn(Path::new(&directory), None).expect("interactive shell should start");
         terminal
             .send(b"printf 'WAVE_NATIVE_PTY_OK\\n'\r")
             .expect("shell should accept input");

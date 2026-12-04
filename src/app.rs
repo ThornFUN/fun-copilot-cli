@@ -9,6 +9,7 @@ use egui::{
 
 use crate::files::ProjectFilesCache;
 use crate::git::ProjectGitCache;
+use crate::hook_bridge::{self, HookBridge};
 use crate::model::{
     ActiveView, PanelLayout, Project, Session, SessionMode, WorkspaceState, WorkspaceStore,
 };
@@ -16,6 +17,7 @@ use crate::terminal::TerminalSession;
 use crate::theme::{self, Icon};
 use crate::ui::files_view::{self, FilesViewAction};
 use crate::ui::git_view;
+use crate::ui::mobile_ui::{self, MobileAction, MobileUiState, RotatedMobileHost};
 use crate::ui::modals::{self, ModalAction, ModalState};
 use crate::ui::sidebar::{self, SidebarAction};
 use crate::ui::terminal_view::{self, TerminalAction};
@@ -28,6 +30,9 @@ pub struct AgentConsoleApp {
     terminal_errors: HashMap<(usize, usize), String>,
     terminal_focused: bool,
     layout_dirty: bool,
+    mobile_ui: MobileUiState,
+    mobile_host: Option<RotatedMobileHost>,
+    hook_bridge: Option<HookBridge>,
     git_caches: HashMap<PathBuf, ProjectGitCache>,
     files_caches: HashMap<PathBuf, ProjectFilesCache>,
 }
@@ -35,6 +40,7 @@ pub struct AgentConsoleApp {
 impl AgentConsoleApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let _ = theme::install_system_cjk_font(&cc.egui_ctx);
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
 
         let store = WorkspaceStore::default_store();
         let fallback_dir = std::env::current_dir()
@@ -45,6 +51,11 @@ impl AgentConsoleApp {
         let mut state = store.load(fallback_dir);
         state.layout.clamp();
         theme::apply_theme(&cc.egui_ctx, state.theme);
+        theme::set_mobile_mode(state.mobile_mode);
+        cc.egui_ctx.set_zoom_factor(1.0);
+
+        let _ = hook_bridge::ensure_copilot_hook_installed();
+        let hook_bridge = HookBridge::start(Some(cc.egui_ctx.clone()), state.mobile_mode);
 
         let mut app = Self {
             store,
@@ -54,6 +65,9 @@ impl AgentConsoleApp {
             terminal_errors: HashMap::new(),
             terminal_focused: true,
             layout_dirty: false,
+            mobile_ui: MobileUiState::default(),
+            mobile_host: None,
+            hook_bridge,
             git_caches: HashMap::new(),
             files_caches: HashMap::new(),
         };
@@ -129,7 +143,8 @@ impl AgentConsoleApp {
             return;
         }
 
-        match TerminalSession::spawn(&project_dir) {
+        let hook_addr = self.hook_bridge.as_ref().map(|b| b.addr().to_string());
+        match TerminalSession::spawn(&project_dir, hook_addr.as_deref()) {
             Ok(mut term) => {
                 if session.launch_copilot {
                     let _ = term.launch_copilot(session.mode, initial_prompt);
@@ -505,8 +520,152 @@ impl AgentConsoleApp {
     }
 
     fn toggle_sidebar(&mut self) {
+        if self.state.mobile_mode {
+            self.mobile_ui.input_sheet_open = false;
+            self.mobile_ui.drawer_open = !self.mobile_ui.drawer_open;
+            return;
+        }
         self.state.layout.sidebar_collapsed = !self.state.layout.sidebar_collapsed;
         self.save_workspace();
+    }
+
+    fn toggle_mobile_mode(&mut self, ctx: &egui::Context) {
+        self.state.mobile_mode = !self.state.mobile_mode;
+        self.mobile_ui.close_overlays();
+        self.files_caches.clear();
+        theme::set_mobile_mode(self.state.mobile_mode);
+        if let Some(bridge) = self.hook_bridge.as_ref() {
+            bridge.set_mobile_mode(self.state.mobile_mode);
+        }
+        ctx.set_zoom_factor(1.0);
+        self.save_workspace();
+    }
+
+    fn handle_mobile_actions(&mut self, ctx: &egui::Context, actions: Vec<MobileAction>) {
+        let active_proj_idx = self.state.active_project;
+        for action in actions {
+            match action {
+                MobileAction::ExitMobileMode => {
+                    if self.state.mobile_mode {
+                        self.toggle_mobile_mode(ctx);
+                    }
+                }
+                MobileAction::ToggleTheme => {
+                    self.toggle_theme(ctx);
+                }
+                MobileAction::SwitchView(view) => {
+                    self.switch_view(view);
+                }
+                MobileAction::SelectSession {
+                    project_idx,
+                    session_idx,
+                } => {
+                    self.state.active_view = ActiveView::Terminal;
+                    self.terminal_focused = true;
+                    self.set_active_project(project_idx, Some(session_idx));
+                }
+                MobileAction::ToggleProjectCollapse(project_idx) => {
+                    if let Some(p) = self.state.projects.get_mut(project_idx) {
+                        p.collapsed = !p.collapsed;
+                        self.save_workspace();
+                    }
+                }
+                MobileAction::OpenNewProjectModal => {
+                    self.modal = ModalState::NewProject {
+                        name: String::new(),
+                        directory: String::new(),
+                        error: None,
+                    };
+                }
+                MobileAction::OpenNewSessionModal(project_idx) => {
+                    if self.state.projects.is_empty() {
+                        self.modal = ModalState::NewProject {
+                            name: String::new(),
+                            directory: String::new(),
+                            error: Some("请先创建一个项目".to_string()),
+                        };
+                    } else {
+                        let idx = project_idx
+                            .unwrap_or(self.state.active_project)
+                            .min(self.state.projects.len().saturating_sub(1));
+                        self.modal = ModalState::NewSession {
+                            project_idx: idx,
+                            initial_prompt: String::new(),
+                            mode: SessionMode::default(),
+                            auto_launch_copilot: false,
+                            error: None,
+                        };
+                    }
+                }
+                MobileAction::AdjustTerminalFont(delta) => {
+                    self.state.mobile_terminal_font_size = (self.state.mobile_terminal_font_size
+                        + delta)
+                        .clamp(
+                            crate::model::MIN_MOBILE_TERMINAL_FONT_SIZE,
+                            crate::model::MAX_MOBILE_TERMINAL_FONT_SIZE,
+                        );
+                    self.save_workspace();
+                }
+                MobileAction::LaunchCopilot => {
+                    let active_sess_idx = self
+                        .state
+                        .projects
+                        .get(active_proj_idx)
+                        .map(|p| p.active_session)
+                        .unwrap_or(0);
+                    self.handle_terminal_action(
+                        active_proj_idx,
+                        active_sess_idx,
+                        terminal_view::TerminalAction::LaunchCopilot,
+                    );
+                }
+                MobileAction::SendTerminalBytes(bytes) => {
+                    if let Some(term) = self
+                        .state
+                        .projects
+                        .get_mut(active_proj_idx)
+                        .and_then(|p| p.active_session_mut())
+                        .and_then(|s| s.terminal.as_mut())
+                    {
+                        term.reset_scrollback();
+                        let _ = term.send(bytes);
+                        self.terminal_focused = true;
+                    }
+                }
+                MobileAction::SendDynamicTerminalBytes(bytes) => {
+                    if let Some(term) = self
+                        .state
+                        .projects
+                        .get_mut(active_proj_idx)
+                        .and_then(|p| p.active_session_mut())
+                        .and_then(|s| s.terminal.as_mut())
+                    {
+                        term.reset_scrollback();
+                        let _ = term.send(&bytes);
+                        self.terminal_focused = true;
+                    }
+                }
+                MobileAction::ResolveHookApproval { id, decision } => {
+                    if let Some(bridge) = self.hook_bridge.as_ref() {
+                        bridge.resolve(id, decision);
+                    }
+                }
+                MobileAction::SubmitTerminalPayload(payload) => {
+                    if let Some(term) = self
+                        .state
+                        .projects
+                        .get_mut(active_proj_idx)
+                        .and_then(|p| p.active_session_mut())
+                        .and_then(|s| s.terminal.as_mut())
+                    {
+                        term.reset_scrollback();
+                        let _ = term.send_paste(&payload);
+                        let _ = term.send(b"\r");
+                        self.terminal_focused = true;
+                    }
+                }
+            }
+        }
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
@@ -661,6 +820,7 @@ impl AgentConsoleApp {
 
         let mut toggle_sidebar_clicked = false;
         let mut toggle_theme_clicked = false;
+        let mut toggle_mobile_clicked = false;
         let mut switch_to = None;
         let mut term_action = None;
         let mut files_action = None;
@@ -700,6 +860,16 @@ impl AgentConsoleApp {
                     if theme::toolbar_icon_button(ui, theme_icon, theme_tooltip) {
                         toggle_theme_clicked = true;
                     }
+                    ui.add_space(2.0);
+                    if theme::toolbar_icon_button_accent(
+                        ui,
+                        Icon::Smartphone,
+                        "切换为全屏手机专版 UI（适合手机 UU 远程操控）",
+                        self.state.mobile_mode,
+                    ) {
+                        toggle_mobile_clicked = true;
+                    }
+
                     ui.add_space(4.0);
                     let (sep_rect, _) =
                         ui.allocate_exact_size(vec2(1.0, 16.0), Sense::hover());
@@ -786,6 +956,10 @@ impl AgentConsoleApp {
             let ctx = ui.ctx().clone();
             self.toggle_theme(&ctx);
         }
+        if toggle_mobile_clicked {
+            let ctx = ui.ctx().clone();
+            self.toggle_mobile_mode(&ctx);
+        }
         if let Some(view) = switch_to {
             self.switch_view(view);
         }
@@ -800,8 +974,220 @@ impl AgentConsoleApp {
         }
     }
 
+    /// Dedicated full-screen Mobile UI shell (fills 100% of the window edge-to-edge for UU Remote).
+    /// Keeps zoom_factor = 1.0 and uses large purpose-built mobile controls + collapsed input dock
+    /// so 80%+ of screen height belongs to the terminal and Copilot CLI TUI options are never clipped.
+    fn render_mobile_shell(&mut self, ui: &mut Ui, base_id: egui::Id, top_pad: i8) {
+        let ctx = ui.ctx().clone();
+        let mut mobile_actions = Vec::new();
+        let overlay_open = !matches!(self.modal, ModalState::None) || self.mobile_ui.has_overlay();
+
+        CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(mobile_ui::ios_bg())
+                    .inner_margin(Margin {
+                        left: 0,
+                        right: 0,
+                        top: top_pad,
+                        bottom: 0,
+                    }),
+            )
+            .show(ui, |ui| {
+                let total_size = ui.available_size();
+                ui.allocate_ui_with_layout(total_size, Layout::top_down(Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+
+                    mobile_ui::render_mobile_header(
+                        ui,
+                        &self.state.projects,
+                        self.state.active_project,
+                        self.state.active_view,
+                        &mut self.mobile_ui,
+                    );
+
+                    let active_proj_idx = self.state.active_project;
+                    let active_dir = self
+                        .state
+                        .projects
+                        .get(active_proj_idx)
+                        .map(|p| p.dir.clone());
+                    let dock_h = if self.state.active_view == ActiveView::Terminal {
+                        mobile_ui::MOBILE_BOTTOM_DOCK_HEIGHT
+                    } else {
+                        0.0
+                    };
+                    let content_h = (ui.available_height() - dock_h).max(160.0);
+                    let content_w = ui.available_width();
+
+                    ui.allocate_ui_with_layout(
+                        vec2(content_w, content_h),
+                        Layout::top_down(Align::Min),
+                        |ui| match self.state.active_view {
+                            ActiveView::Terminal => {
+                                let active_sess_idx = self
+                                    .state
+                                    .projects
+                                    .get(active_proj_idx)
+                                    .map(|p| p.active_session)
+                                    .unwrap_or(0);
+                                let err_msg = self
+                                    .terminal_errors
+                                    .get(&(active_proj_idx, active_sess_idx))
+                                    .cloned();
+                                let mut font_size = self.state.mobile_terminal_font_size;
+                                let term_action = if let Some(project) =
+                                    self.state.projects.get_mut(active_proj_idx)
+                                {
+                                    let dir = project.dir.clone();
+                                    let sess = project.active_session_mut();
+                                    terminal_view::render_terminal_view(
+                                        ui,
+                                        Some(dir.as_path()),
+                                        sess,
+                                        err_msg.as_deref(),
+                                        &mut self.terminal_focused,
+                                        overlay_open,
+                                        (active_proj_idx, active_sess_idx),
+                                        &mut font_size,
+                                    )
+                                } else {
+                                    terminal_view::render_terminal_view(
+                                        ui,
+                                        None,
+                                        None,
+                                        None,
+                                        &mut self.terminal_focused,
+                                        overlay_open,
+                                        (0, 0),
+                                        &mut font_size,
+                                    )
+                                };
+                                self.state.mobile_terminal_font_size = font_size;
+                                if let Some(action) = term_action {
+                                    self.handle_terminal_action(
+                                        active_proj_idx,
+                                        active_sess_idx,
+                                        action,
+                                    );
+                                }
+                            }
+                            ActiveView::Git => {
+                                if let Some(dir) = active_dir {
+                                    self.ensure_git_cache(&dir);
+                                    let mut layout_changed = false;
+                                    if let Some(cache) = self.git_caches.get_mut(&dir) {
+                                        layout_changed = git_view::render_git_view(
+                                            ui,
+                                            &dir,
+                                            cache,
+                                            &mut self.state.layout,
+                                        );
+                                    }
+                                    if layout_changed {
+                                        self.layout_dirty = true;
+                                    }
+                                } else {
+                                    empty_project_placeholder(ui);
+                                }
+                            }
+                            ActiveView::Files => {
+                                if let Some(dir) = active_dir {
+                                    self.ensure_files_cache(&dir);
+                                    let mut layout_changed = false;
+                                    if let Some(cache) = self.files_caches.get_mut(&dir) {
+                                        layout_changed = files_view::render_files_view(
+                                            ui,
+                                            cache,
+                                            &mut self.state.layout,
+                                            overlay_open,
+                                        );
+                                    }
+                                    if layout_changed {
+                                        self.layout_dirty = true;
+                                    }
+                                } else {
+                                    empty_project_placeholder(ui);
+                                }
+                            }
+                        },
+                    );
+
+                    if self.state.active_view == ActiveView::Terminal {
+                        mobile_ui::render_mobile_bottom_dock(
+                            ui,
+                            &mut self.mobile_ui,
+                            &mut mobile_actions,
+                        );
+                    }
+                });
+            });
+
+        mobile_ui::render_mobile_more_menu(
+            &ctx,
+            base_id,
+            top_pad as f32,
+            self.state.active_project,
+            self.state.mobile_terminal_font_size,
+            &mut self.mobile_ui,
+            &mut mobile_actions,
+        );
+
+        let pending_hook_approval = self
+            .hook_bridge
+            .as_ref()
+            .and_then(HookBridge::front_snapshot);
+
+        if let Some((snapshot, pending_count)) = pending_hook_approval.as_ref() {
+            mobile_ui::render_mobile_hook_approval_dialog(
+                &ctx,
+                base_id,
+                snapshot,
+                *pending_count,
+                &mut mobile_actions,
+            );
+        } else {
+            let detected_choice = if self.state.active_view == ActiveView::Terminal {
+                self.state
+                    .projects
+                    .get(self.state.active_project)
+                    .and_then(|p| p.active_session())
+                    .and_then(|s| s.terminal.as_ref())
+                    .and_then(mobile_ui::detect_terminal_prompt_menu)
+            } else {
+                None
+            };
+
+            mobile_ui::render_mobile_choice_dialog(
+                &ctx,
+                base_id,
+                detected_choice.as_ref(),
+                &mut self.mobile_ui,
+                &mut mobile_actions,
+            );
+        }
+
+        mobile_ui::render_mobile_drawer(
+            &ctx,
+            base_id,
+            top_pad as f32,
+            &self.state,
+            &mut self.mobile_ui,
+            &mut mobile_actions,
+        );
+
+        mobile_ui::render_mobile_input_sheet(
+            &ctx,
+            base_id,
+            &mut self.mobile_ui,
+            &mut mobile_actions,
+        );
+
+        self.handle_mobile_actions(&ctx, mobile_actions);
+    }
+
     fn render_main_card(&mut self, ui: &mut Ui) {
-        let modal_open = !matches!(self.modal, ModalState::None);
+        let overlay_open = !matches!(self.modal, ModalState::None);
 
         Frame::new()
             .fill(theme::bg_surface())
@@ -846,7 +1232,7 @@ impl AgentConsoleApp {
                                     sess,
                                     err_msg.as_deref(),
                                     &mut self.terminal_focused,
-                                    modal_open,
+                                    overlay_open,
                                     (active_proj_idx, active_sess_idx),
                                     &mut font_size,
                                 )
@@ -857,7 +1243,7 @@ impl AgentConsoleApp {
                                     None,
                                     None,
                                     &mut self.terminal_focused,
-                                    modal_open,
+                                    overlay_open,
                                     (0, 0),
                                     &mut font_size,
                                 )
@@ -902,7 +1288,7 @@ impl AgentConsoleApp {
                                         ui,
                                         cache,
                                         &mut self.state.layout,
-                                        modal_open,
+                                        overlay_open,
                                     );
                                 }
                                 if layout_changed {
@@ -977,17 +1363,54 @@ impl eframe::App for AgentConsoleApp {
         };
         ctx.request_repaint_after(repaint_interval);
 
-        // Modal overlay
+        // Global shortcuts (Cmd+<key> on macOS; Ctrl+Shift+<key> elsewhere to avoid terminal Ctrl collisions)
+        if matches!(self.modal, ModalState::None) {
+            self.handle_global_shortcuts(&ctx);
+        }
+
+        // Dedicated full-screen Mobile UI mode: rotated 90 degrees counter-clockwise
+        // so the landscape Mac display fills a portrait phone screen edge-to-edge.
+        if self.state.mobile_mode {
+            let prev_theme = self.state.theme;
+            let mut host = self
+                .mobile_host
+                .take()
+                .unwrap_or_else(|| RotatedMobileHost::new(self.state.theme));
+            host.apply_theme(self.state.theme);
+
+            CentralPanel::default()
+                .frame(Frame::new().fill(theme::bg_surface()).inner_margin(Margin::ZERO))
+                .show(ui, |ui| {
+                    let host_rect = ui.max_rect();
+                    host.render_rotated_ccw(ui, host_rect, |mobile_ui_root| {
+                        let mobile_ctx = mobile_ui_root.ctx().clone();
+                        let backdrop_id = mobile_ui_root.scope_id().with("mobile-modal-backdrop");
+                        if let Some(action) = modals::render_modals(
+                            &mobile_ctx,
+                            backdrop_id,
+                            &mut self.modal,
+                            &self.state.projects,
+                        ) {
+                            self.handle_modal_action(action);
+                        }
+                        self.render_mobile_shell(mobile_ui_root, backdrop_id, 0);
+                    });
+                });
+
+            if self.state.theme != prev_theme {
+                theme::apply_theme(&ctx, self.state.theme);
+                host.apply_theme(self.state.theme);
+            }
+            self.mobile_host = Some(host);
+            return;
+        }
+
+        // Modal overlay (desktop mode)
         let backdrop_id = ui.scope_id().with("modal-backdrop");
         if let Some(action) =
             modals::render_modals(&ctx, backdrop_id, &mut self.modal, &self.state.projects)
         {
             self.handle_modal_action(action);
-        }
-
-        // Global shortcuts (Cmd+<key> on macOS; Ctrl+Shift+<key> elsewhere to avoid terminal Ctrl collisions)
-        if matches!(self.modal, ModalState::None) {
-            self.handle_global_shortcuts(&ctx);
         }
 
         // Main outer canvas with macOS titlebar safe-area inset at top so traffic lights never overlap cards
@@ -1072,7 +1495,7 @@ impl eframe::App for AgentConsoleApp {
 
 fn top_tab_button(ui: &mut Ui, icon: Icon, label: &str, active: bool) -> egui::Response {
     let width = if label.len() <= 5 { 68.0 } else { 86.0 };
-    let height = 26.0;
+    let height = if theme::is_mobile_mode() { 30.0 } else { 26.0 };
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
 
     let fill = if active {

@@ -197,7 +197,7 @@ pub fn is_previewable_image(path: &Path) -> bool {
 impl ComposerState {
     pub fn desired_height(&self) -> f32 {
         if self.collapsed {
-            return 32.0;
+            return if theme::is_mobile_mode() { 38.0 } else { 32.0 };
         }
         let strip_h = if self.attachments.is_empty() {
             0.0
@@ -205,7 +205,8 @@ impl ComposerState {
             78.0
         };
         let extra_lines = self.text.lines().count().saturating_sub(2).min(3) as f32;
-        106.0 + strip_h + extra_lines * 18.0
+        let base_h = if theme::is_mobile_mode() { 114.0 } else { 106.0 };
+        base_h + strip_h + extra_lines * 18.0
     }
 
     pub fn add_path(&mut self, ctx: &egui::Context, path: PathBuf, is_temp_paste: bool) {
@@ -327,9 +328,10 @@ pub fn render_composer(
     };
 
     if state.collapsed {
+        let mobile = theme::is_mobile_mode();
         Frame::new()
             .fill(theme::bg_surface())
-            .inner_margin(Margin::symmetric(12, 4))
+            .inner_margin(Margin::symmetric(12, if mobile { 7 } else { 4 }))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -341,9 +343,9 @@ pub fn render_composer(
                     let btn = ui.add(
                         egui::Button::new(
                             RichText::new(format!(
-                                "⌃ 展开多模态输入栏（支持截图预览与文件拖拽）{badge}"
+                                "⌃ 展开输入栏（支持截图预览与文件拖拽）{badge}"
                             ))
-                            .size(11.5)
+                            .size(if mobile { 12.5 } else { 11.5 })
                             .color(theme::text_secondary()),
                         )
                         .fill(Color32::TRANSPARENT)
@@ -520,6 +522,7 @@ pub fn render_composer(
                     ui.add_space(4.0);
 
                     // 3. Bottom action bar
+                    let mobile = theme::is_mobile_mode();
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
 
@@ -527,9 +530,10 @@ pub fn render_composer(
                             .add(
                                 egui::Button::new(
                                     RichText::new("+ 图片/文件")
-                                        .size(11.5)
+                                        .size(if mobile { 12.0 } else { 11.5 })
                                         .color(theme::text_primary()),
                                 )
+                                .min_size(vec2(0.0, if mobile { 28.0 } else { 22.0 }))
                                 .fill(theme::bg_surface())
                                 .stroke(Stroke::new(1.0, theme::border()))
                                 .corner_radius(CornerRadius::same(theme::RADIUS_SM)),
@@ -543,19 +547,20 @@ pub fn render_composer(
                             }
                         }
 
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("粘贴截图")
-                                        .size(11.5)
-                                        .color(theme::text_primary()),
+                        if !mobile
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("粘贴截图")
+                                            .size(11.5)
+                                            .color(theme::text_primary()),
+                                    )
+                                    .fill(theme::bg_surface())
+                                    .stroke(Stroke::new(1.0, theme::border()))
+                                    .corner_radius(CornerRadius::same(theme::RADIUS_SM)),
                                 )
-                                .fill(theme::bg_surface())
-                                .stroke(Stroke::new(1.0, theme::border()))
-                                .corner_radius(CornerRadius::same(theme::RADIUS_SM)),
-                            )
-                            .on_hover_text("将剪贴板中的截图加入预览栏")
-                            .clicked()
+                                .on_hover_text("将剪贴板中的截图加入预览栏")
+                                .clicked()
                         {
                             trigger_paste_image = true;
                         }
@@ -566,7 +571,7 @@ pub fn render_composer(
                                     .size(11.0)
                                     .color(theme::accent()),
                             );
-                        } else {
+                        } else if !mobile {
                             ui.label(
                                 RichText::new("Enter 发送 · Shift+Enter 换行")
                                     .size(11.0)
@@ -597,10 +602,14 @@ pub fn render_composer(
                                     can_send,
                                     egui::Button::new(
                                         RichText::new("发送 ↑")
-                                            .size(12.0)
+                                            .size(if mobile { 13.0 } else { 12.0 })
                                             .strong()
                                             .color(send_text_color),
                                     )
+                                    .min_size(vec2(
+                                        if mobile { 68.0 } else { 0.0 },
+                                        if mobile { 28.0 } else { 22.0 },
+                                    ))
                                     .fill(send_fill)
                                     .stroke(send_stroke)
                                     .corner_radius(CornerRadius::same(8)),
@@ -614,9 +623,10 @@ pub fn render_composer(
                                 .add(
                                     egui::Button::new(
                                         RichText::new("⌄ 收起")
-                                            .size(11.5)
+                                            .size(if mobile { 12.0 } else { 11.5 })
                                             .color(theme::text_muted()),
                                     )
+                                    .min_size(vec2(0.0, if mobile { 28.0 } else { 22.0 }))
                                     .fill(Color32::TRANSPARENT)
                                     .frame(false),
                                 )

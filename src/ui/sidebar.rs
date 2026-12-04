@@ -334,7 +334,7 @@ fn render_project_group(
     actions: &mut Vec<SidebarAction>,
 ) -> egui::Rect {
     let row_width = ui.available_width();
-    let row_height = 46.0;
+    let row_height = if theme::is_mobile_mode() { 52.0 } else { 46.0 };
     let (rect, response) =
         ui.allocate_exact_size(vec2(row_width, row_height), Sense::click_and_drag());
     let is_dragging_self = matches!(active_drag, Some(DragItem::Project { from }) if *from == project_idx);
@@ -486,7 +486,13 @@ fn render_session_row(
 ) -> egui::Rect {
     let status = session.effective_status();
     let is_processing = matches!(status, SessionStatus::Processing { .. });
-    let row_height = if is_processing { 38.0 } else { 32.0 };
+    let mobile = theme::is_mobile_mode();
+    let row_height = match (mobile, is_processing) {
+        (true, true) => 44.0,
+        (true, false) => 38.0,
+        (false, true) => 38.0,
+        (false, false) => 32.0,
+    };
     let indent = 16.0;
     let total_width = ui.available_width();
     let (full_rect, _) = ui.allocate_exact_size(vec2(total_width, row_height), Sense::hover());

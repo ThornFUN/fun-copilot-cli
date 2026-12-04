@@ -1,6 +1,7 @@
 mod app;
 mod files;
 mod git;
+mod hook_bridge;
 mod model;
 mod terminal;
 mod theme;
@@ -37,7 +38,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1360.0, 860.0])
-            .with_min_inner_size([960.0, 620.0])
+            .with_min_inner_size([640.0, 480.0])
             .with_fullsize_content_view(true)
             .with_title_shown(false)
             .with_titlebar_shown(true)

@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use egui::{Color32, Context, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
 
@@ -144,6 +144,15 @@ impl ThemePalette {
 }
 
 static CURRENT_THEME_MODE: AtomicU8 = AtomicU8::new(0);
+static MOBILE_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn is_mobile_mode() -> bool {
+    MOBILE_MODE_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub fn set_mobile_mode(enabled: bool) {
+    MOBILE_MODE_ACTIVE.store(enabled, Ordering::Relaxed);
+}
 
 pub fn current_mode() -> ThemeMode {
     match CURRENT_THEME_MODE.load(Ordering::Relaxed) {
@@ -531,6 +540,8 @@ pub enum Icon {
     Sun,
     Moon,
     Locate,
+    Smartphone,
+    Minus,
 }
 
 pub fn icon_button(ui: &mut Ui, icon: Icon, tooltip: &str, size: f32) -> bool {
@@ -567,7 +578,10 @@ pub fn toolbar_icon_button(ui: &mut Ui, icon: Icon, tooltip: &str) -> bool {
 }
 
 pub fn toolbar_icon_button_accent(ui: &mut Ui, icon: Icon, tooltip: &str, active: bool) -> bool {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), Sense::click());
+    let mobile = is_mobile_mode();
+    let btn_size = if mobile { 30.0 } else { 26.0 };
+    let icon_size = if mobile { 14.5 } else { 13.0 };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(btn_size, btn_size), Sense::click());
     let bg = if active {
         accent_bg()
     } else if response.hovered() {
@@ -589,7 +603,7 @@ pub fn toolbar_icon_button_accent(ui: &mut Ui, icon: Icon, tooltip: &str, active
     }
     paint_icon(
         ui.painter(),
-        Rect::from_center_size(rect.center(), egui::vec2(13.0, 13.0)),
+        Rect::from_center_size(rect.center(), egui::vec2(icon_size, icon_size)),
         icon,
         if active {
             blue()
@@ -817,6 +831,17 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             painter.line_segment([c + egui::vec2(0.0, 5.2), c + egui::vec2(0.0, 2.0)], stroke);
             painter.line_segment([c + egui::vec2(-5.2, 0.0), c + egui::vec2(-2.0, 0.0)], stroke);
             painter.line_segment([c + egui::vec2(5.2, 0.0), c + egui::vec2(2.0, 0.0)], stroke);
+        }
+        Icon::Smartphone => {
+            let body = Rect::from_center_size(c, egui::vec2(8.0, 12.0));
+            painter.rect_stroke(body, CornerRadius::same(2), stroke, StrokeKind::Inside);
+            painter.line_segment(
+                [c + egui::vec2(-1.5, 3.8), c + egui::vec2(1.5, 3.8)],
+                stroke,
+            );
+        }
+        Icon::Minus => {
+            painter.line_segment([c + egui::vec2(-4.5, 0.0), c + egui::vec2(4.5, 0.0)], stroke);
         }
     }
 }

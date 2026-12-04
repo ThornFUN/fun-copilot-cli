@@ -180,11 +180,38 @@ impl PanelLayout {
 }
 
 pub const DEFAULT_TERMINAL_FONT_SIZE: f32 = 13.5;
+pub const DEFAULT_MOBILE_TERMINAL_FONT_SIZE: f32 = 11.0;
+pub const MIN_MOBILE_TERMINAL_FONT_SIZE: f32 = 8.0;
+pub const MAX_MOBILE_TERMINAL_FONT_SIZE: f32 = 16.0;
 pub const MIN_TERMINAL_FONT_SIZE: f32 = 10.0;
-pub const MAX_TERMINAL_FONT_SIZE: f32 = 24.0;
+pub const MAX_TERMINAL_FONT_SIZE: f32 = 36.0;
+
+pub const DEFAULT_UI_ZOOM: f32 = 1.0;
+pub const DEFAULT_MOBILE_UI_ZOOM: f32 = 1.6;
+pub const MIN_UI_ZOOM: f32 = 0.85;
+pub const MAX_UI_ZOOM: f32 = 2.2;
 
 fn default_terminal_font_size() -> f32 {
     DEFAULT_TERMINAL_FONT_SIZE
+}
+
+fn default_mobile_terminal_font_size() -> f32 {
+    DEFAULT_MOBILE_TERMINAL_FONT_SIZE
+}
+
+fn default_ui_zoom() -> f32 {
+    DEFAULT_UI_ZOOM
+}
+
+fn default_mobile_ui_zoom() -> f32 {
+    DEFAULT_MOBILE_UI_ZOOM
+}
+
+pub fn clamp_ui_zoom(value: f32, fallback: f32) -> f32 {
+    if !value.is_finite() {
+        return fallback.clamp(MIN_UI_ZOOM, MAX_UI_ZOOM);
+    }
+    value.clamp(MIN_UI_ZOOM, MAX_UI_ZOOM)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -199,6 +226,14 @@ pub struct WorkspaceState {
     pub theme: ThemeMode,
     #[serde(default = "default_terminal_font_size")]
     pub terminal_font_size: f32,
+    #[serde(default = "default_mobile_terminal_font_size")]
+    pub mobile_terminal_font_size: f32,
+    #[serde(default = "default_ui_zoom")]
+    pub ui_zoom: f32,
+    #[serde(default)]
+    pub mobile_mode: bool,
+    #[serde(default = "default_mobile_ui_zoom")]
+    pub mobile_ui_zoom: f32,
 }
 
 impl WorkspaceState {
@@ -215,6 +250,10 @@ impl WorkspaceState {
             layout: PanelLayout::default(),
             theme: ThemeMode::default(),
             terminal_font_size: DEFAULT_TERMINAL_FONT_SIZE,
+            mobile_terminal_font_size: DEFAULT_MOBILE_TERMINAL_FONT_SIZE,
+            ui_zoom: DEFAULT_UI_ZOOM,
+            mobile_mode: false,
+            mobile_ui_zoom: DEFAULT_MOBILE_UI_ZOOM,
         }
     }
 
@@ -330,6 +369,18 @@ impl WorkspaceStore {
         state.terminal_font_size = state
             .terminal_font_size
             .clamp(MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE);
+        state.mobile_terminal_font_size = if state.mobile_terminal_font_size.is_finite()
+            && state.mobile_terminal_font_size <= MAX_MOBILE_TERMINAL_FONT_SIZE
+        {
+            state
+                .mobile_terminal_font_size
+                .clamp(MIN_MOBILE_TERMINAL_FONT_SIZE, MAX_MOBILE_TERMINAL_FONT_SIZE)
+        } else {
+            // Migrate legacy pre-390pt font sizes (e.g. 18–24pt) to the compact 390pt default.
+            DEFAULT_MOBILE_TERMINAL_FONT_SIZE
+        };
+        state.ui_zoom = clamp_ui_zoom(state.ui_zoom, DEFAULT_UI_ZOOM);
+        state.mobile_ui_zoom = clamp_ui_zoom(state.mobile_ui_zoom, DEFAULT_MOBILE_UI_ZOOM);
         state
     }
 
@@ -531,6 +582,32 @@ mod tests {
         store.save(&state).expect("save should work");
         let loaded = store.load(PathBuf::from("/tmp/p0"));
         assert_eq!(loaded.terminal_font_size, super::MIN_TERMINAL_FONT_SIZE);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn defaults_and_clamps_ui_zoom_and_mobile_mode() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("fun-copilot-cli-zoom-{unique}.json"));
+        let store = WorkspaceStore { path: path.clone() };
+
+        let mut state = WorkspaceState::default_with_dir(PathBuf::from("/tmp/p0"));
+        assert!(!state.mobile_mode);
+        assert!((state.ui_zoom - super::DEFAULT_UI_ZOOM).abs() < 0.001);
+        assert!((state.mobile_ui_zoom - super::DEFAULT_MOBILE_UI_ZOOM).abs() < 0.001);
+
+        state.mobile_mode = true;
+        state.ui_zoom = 9.0;
+        state.mobile_ui_zoom = 0.1;
+        store.save(&state).expect("save should work");
+        let loaded = store.load(PathBuf::from("/tmp/p0"));
+        assert!(loaded.mobile_mode);
+        assert_eq!(loaded.ui_zoom, super::MAX_UI_ZOOM);
+        assert_eq!(loaded.mobile_ui_zoom, super::MIN_UI_ZOOM);
 
         let _ = std::fs::remove_file(path);
     }

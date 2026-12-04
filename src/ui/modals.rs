@@ -88,6 +88,7 @@ pub fn render_modals(
 
     let mut action = None;
     let mut should_close = false;
+    let max_modal_w = (screen.width() - 32.0).max(260.0);
 
     match modal {
         ModalState::None => {}
@@ -100,7 +101,7 @@ pub fn render_modals(
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .fixed_size([440.0, 220.0])
+                .fixed_size([440.0_f32.min(max_modal_w), 220.0])
                 .frame(modal_frame())
                 .show(ctx, |ui| {
                     ui.label(RichText::new("项目名称").size(12.5).color(theme::text_secondary()));
@@ -180,7 +181,7 @@ pub fn render_modals(
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .fixed_size([460.0, 290.0])
+                .fixed_size([460.0_f32.min(max_modal_w), 290.0])
                 .frame(modal_frame())
                 .show(ctx, |ui| {
                     ui.label(RichText::new("所属项目").size(12.5).color(theme::text_secondary()));
@@ -260,7 +261,7 @@ pub fn render_modals(
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .fixed_size([380.0, 150.0])
+                .fixed_size([380.0_f32.min(max_modal_w), 150.0])
                 .frame(modal_frame())
                 .show(ctx, |ui| {
                     ui.label(RichText::new("新项目名称").size(12.5).color(theme::text_secondary()));
@@ -302,7 +303,7 @@ pub fn render_modals(
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .fixed_size([380.0, 150.0])
+                .fixed_size([380.0_f32.min(max_modal_w), 150.0])
                 .frame(modal_frame())
                 .show(ctx, |ui| {
                     ui.label(RichText::new("新会话标题").size(12.5).color(theme::text_secondary()));
@@ -343,7 +344,7 @@ pub fn render_modals(
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .fixed_size([400.0, 160.0])
+                .fixed_size([400.0_f32.min(max_modal_w), 160.0])
                 .frame(modal_frame())
                 .show(ctx, |ui| {
                     ui.label(

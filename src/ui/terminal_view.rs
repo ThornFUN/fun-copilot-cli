@@ -12,6 +12,17 @@ use crate::terminal;
 use crate::theme::{self, Icon};
 use crate::ui::composer::{self, ComposerState};
 
+fn terminal_default_colors() -> (Color32, Color32) {
+    if theme::is_mobile_mode() {
+        (
+            Color32::from_rgb(0xe8, 0xe8, 0xea),
+            Color32::from_rgb(0x1c, 0x1c, 0x1e),
+        )
+    } else {
+        (theme::text_primary(), theme::bg_terminal())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TerminalSelection {
     anchor: (u16, u16),
@@ -33,6 +44,24 @@ struct SelectionDragState {
     start_pos: egui::Pos2,
     anchor: (u16, u16),
     dragging: bool,
+}
+
+static MOBILE_SELECT_MODE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn is_mobile_select_mode() -> bool {
+    MOBILE_SELECT_MODE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_mobile_select_mode(enabled: bool) {
+    MOBILE_SELECT_MODE.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[derive(Clone, Copy, Default)]
+struct MobileTouchState {
+    scroll_last_y: Option<f32>,
+    scroll_accum_y: f32,
+    scroll_dragged: bool,
 }
 
 pub enum TerminalAction {
@@ -244,8 +273,9 @@ fn paint_terminal_row(
             continue;
         }
         let span = if cell.is_wide() { 2u16 } else { 1u16 }.min(pty_cols.saturating_sub(col));
-        let style = terminal::terminal_cell_style(cell, theme::text_primary(), theme::bg_terminal());
-        if style.background != theme::bg_terminal() {
+        let (default_fg, default_bg) = terminal_default_colors();
+        let style = terminal::terminal_cell_style(cell, default_fg, default_bg);
+        if style.background != default_bg {
             match bg_run {
                 Some((start, end, color)) if end == col && color == style.background => {
                     bg_run = Some((start, col + span, color));
@@ -317,7 +347,8 @@ fn paint_terminal_row(
             continue;
         }
         let span = if cell.is_wide() { 2u16 } else { 1u16 }.min(pty_cols.saturating_sub(col));
-        let style = terminal::terminal_cell_style(cell, theme::text_primary(), theme::bg_terminal());
+        let (default_fg, default_bg) = terminal_default_colors();
+        let style = terminal::terminal_cell_style(cell, default_fg, default_bg);
 
         if style.underline {
             let fg = terminal_foreground_color(style);
@@ -511,17 +542,42 @@ pub fn render_terminal_view(
     }
 
     ui.vertical(|ui| {
-        // Upper PTY terminal output canvas + lower collapsible Doubao-style multimodal composer
+        // In dedicated Mobile UI mode, give 100% of this container to the edge-to-edge PTY canvas
+        // so Copilot CLI's interactive TUI option menus are never clipped or hidden.
         ui.spacing_mut().item_spacing.y = 0.0;
-        let body_height = ui.available_height().max(180.0);
-        let composer_h = composer_state.desired_height().min((body_height * 0.45).max(110.0));
+        let mobile_canvas_only = theme::is_mobile_mode();
+        let body_height = ui.available_height().max(160.0);
+        let composer_h = if mobile_canvas_only {
+            0.0
+        } else {
+            composer_state
+                .desired_height()
+                .min((body_height * 0.45).max(110.0))
+        };
         let term_outer_h = (body_height - composer_h).max(100.0);
-        let inner_height = (term_outer_h - 20.0).max(80.0);
+        let (_, default_bg) = terminal_default_colors();
+        let (frame, inner_height) = if mobile_canvas_only {
+            let h = (term_outer_h - 12.0 - 28.0).max(80.0);
+            let f = Frame::new()
+                .fill(default_bg)
+                .corner_radius(CornerRadius::same(14))
+                .outer_margin(Margin {
+                    left: 16,
+                    right: 16,
+                    top: 0,
+                    bottom: 12,
+                })
+                .inner_margin(Margin::same(14));
+            (f, h)
+        } else {
+            let h = (term_outer_h - 20.0).max(80.0);
+            let f = Frame::new()
+                .fill(default_bg)
+                .inner_margin(Margin::symmetric(14, 10));
+            (f, h)
+        };
 
-        Frame::new()
-            .fill(theme::bg_terminal())
-            .inner_margin(Margin::symmetric(14, 10))
-            .show(ui, |ui| {
+        frame.show(ui, |ui| {
                 ui.set_min_size(vec2(ui.available_width(), inner_height));
                 ui.set_max_height(inner_height);
 
@@ -539,11 +595,19 @@ pub fn render_terminal_view(
                     return;
                 };
 
-                let clamped_size = font_size.clamp(MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE);
+                let (min_font, max_font) = if mobile_canvas_only {
+                    (
+                        crate::model::MIN_MOBILE_TERMINAL_FONT_SIZE,
+                        crate::model::MAX_MOBILE_TERMINAL_FONT_SIZE,
+                    )
+                } else {
+                    (MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE)
+                };
+                let clamped_size = font_size.clamp(min_font, max_font);
                 *font_size = clamped_size;
                 let font = FontId::monospace(clamped_size);
-                let char_width = ui.fonts_mut(|f| f.glyph_width(&font, 'M')).max(6.0);
-                let row_height = ui.fonts_mut(|f| f.row_height(&font)).max(14.0);
+                let char_width = ui.fonts_mut(|f| f.glyph_width(&font, 'M')).max(4.0);
+                let row_height = ui.fonts_mut(|f| f.row_height(&font)).max(10.0);
 
                 let search_id = ui.scope_id().with(("terminal-search", session_salt));
                 let mut search_state = ui
@@ -663,11 +727,14 @@ pub fn render_terminal_view(
                     .stick_to_bottom(true)
                     .auto_shrink([false, false])
                     .show_viewport(ui, |ui, viewport| {
-                        let cols = ((viewport.width() / char_width).floor() as u16).clamp(30, 300);
+                        let min_cols = if mobile_canvas_only { 16 } else { 30 };
+                        let cols =
+                            ((viewport.width() / char_width).floor() as u16).clamp(min_cols, 300);
                         let visible_rows =
                             ((viewport.height() / row_height).floor() as u16).clamp(8, 120);
-                        let hide_tui_prompt =
-                            !composer_state.collapsed && term.scrollback_offset() == 0;
+                        let hide_tui_prompt = !mobile_canvas_only
+                            && !composer_state.collapsed
+                            && term.scrollback_offset() == 0;
                         let extra_rows = if hide_tui_prompt {
                             composer_state.hidden_tui_rows.min(8)
                         } else {
@@ -714,7 +781,30 @@ pub fn render_terminal_view(
                         grid_origin = origin;
                         let painter = ui.painter().clone();
 
-                        // Update text selection from mouse gestures (drag, double-click, triple-click)
+                        let mobile_touch_id =
+                            ui.scope_id().with(("terminal-mobile-touch", session_salt));
+                        let mut mobile_touch = ui
+                            .ctx()
+                            .data(|d| d.get_temp::<MobileTouchState>(mobile_touch_id))
+                            .unwrap_or_default();
+                        let mobile_select_mode =
+                            mobile_canvas_only && is_mobile_select_mode();
+
+                        // Reserve bottom-right corner only when a temporary floating pill is shown
+                        // (`复制`/`完成` during active text selection, or `↓ 到底` when scrolled up).
+                        let mobile_pill_rect = if mobile_canvas_only
+                            && (mobile_select_mode || term.scrollback_offset() > 0)
+                        {
+                            let pill_w = if mobile_select_mode { 114.0 } else { 88.0 };
+                            egui::Rect::from_min_max(
+                                egui::pos2(area_rect.max.x - pill_w - 6.0, area_rect.max.y - 36.0),
+                                area_rect.max,
+                            )
+                        } else {
+                            egui::Rect::NOTHING
+                        };
+
+                        // Update text selection / mobile touch scrolling from pointer gestures
                         if !modal_open {
                             let (primary_pressed, primary_down, primary_released, interact_pos) =
                                 ui.ctx().input(|i| {
@@ -726,8 +816,12 @@ pub fn render_terminal_view(
                                     )
                                 });
 
+                            let in_canvas = |p: egui::Pos2| {
+                                area_rect.contains(p) && !mobile_pill_rect.contains(p)
+                            };
+
                             if response.triple_clicked() {
-                                if let Some(pos) = interact_pos.filter(|p| area_rect.contains(*p)) {
+                                if let Some(pos) = interact_pos.filter(|p| in_canvas(*p)) {
                                     let (row, _) = pos_to_cell_0based(
                                         origin,
                                         pos,
@@ -745,7 +839,7 @@ pub fn render_terminal_view(
                                     auto_copy_selection = true;
                                 }
                             } else if response.double_clicked() {
-                                if let Some(pos) = interact_pos.filter(|p| area_rect.contains(*p)) {
+                                if let Some(pos) = interact_pos.filter(|p| in_canvas(*p)) {
                                     let (row, col) = pos_to_cell_0based(
                                         origin,
                                         pos,
@@ -766,8 +860,76 @@ pub fn render_terminal_view(
                                     suppress_tui_mouse = true;
                                     auto_copy_selection = true;
                                 }
+                            } else if mobile_canvas_only && !mobile_select_mode {
+                                // Mobile default: 1-finger vertical drag smoothly scrolls the
+                                // terminal (both scrollback history and mouse-tracked TUI apps).
+                                if primary_pressed {
+                                    if let Some(pos) = interact_pos.filter(|p| in_canvas(*p)) {
+                                        mobile_touch.scroll_last_y = Some(pos.y);
+                                        mobile_touch.scroll_accum_y = 0.0;
+                                        mobile_touch.scroll_dragged = false;
+                                    } else {
+                                        mobile_touch.scroll_last_y = None;
+                                    }
+                                } else if primary_down {
+                                    if let (Some(last_y), Some(pos)) =
+                                        (mobile_touch.scroll_last_y, interact_pos)
+                                    {
+                                        let dy = pos.y - last_y;
+                                        mobile_touch.scroll_last_y = Some(pos.y);
+                                        if dy.abs() > 0.5 {
+                                            mobile_touch.scroll_accum_y += dy;
+                                        }
+                                        let step = (row_height * 0.85).max(10.0);
+                                        if mobile_touch.scroll_accum_y.abs() >= step {
+                                            mobile_touch.scroll_dragged = true;
+                                            suppress_tui_mouse = true;
+                                            let lines =
+                                                (mobile_touch.scroll_accum_y / step).trunc()
+                                                    as isize;
+                                            mobile_touch.scroll_accum_y -= lines as f32 * step;
+                                            let (mode, encoding) = term.mouse_protocol();
+                                            if mode != vt100::MouseProtocolMode::None {
+                                                let wheel_btn = if lines > 0 { 64u8 } else { 65u8 };
+                                                let col = (((pos.x - origin.x) / char_width)
+                                                    .floor()
+                                                    as i32
+                                                    + 1)
+                                                .clamp(1, i32::from(pty_cols.max(1)))
+                                                    as u16;
+                                                let row = (((pos.y - origin.y) / row_height)
+                                                    .floor()
+                                                    as i32
+                                                    + 1)
+                                                .clamp(1, total_rows as i32)
+                                                    as u16;
+                                                for _ in 0..lines.unsigned_abs().min(12) {
+                                                    if let Some(bytes) =
+                                                        terminal::encode_mouse_event(
+                                                            mode, encoding, wheel_btn, col, row,
+                                                            true,
+                                                        )
+                                                    {
+                                                        let _ = term.send(&bytes);
+                                                    }
+                                                }
+                                            } else {
+                                                term.scroll_lines(lines);
+                                            }
+                                        }
+                                    }
+                                } else if primary_released {
+                                    if mobile_touch.scroll_dragged {
+                                        suppress_tui_mouse = true;
+                                    } else {
+                                        selection = None;
+                                    }
+                                    mobile_touch.scroll_last_y = None;
+                                    mobile_touch.scroll_accum_y = 0.0;
+                                    mobile_touch.scroll_dragged = false;
+                                }
                             } else if primary_pressed {
-                                if let Some(pos) = interact_pos.filter(|p| area_rect.contains(*p)) {
+                                if let Some(pos) = interact_pos.filter(|p| in_canvas(*p)) {
                                     let cell = pos_to_cell_0based(
                                         origin,
                                         pos,
@@ -817,6 +979,9 @@ pub fn render_terminal_view(
                                 }
                             }
                         }
+
+                        ui.ctx()
+                            .data_mut(|d| d.insert_temp(mobile_touch_id, mobile_touch));
 
                         // Paint each visible PTY row on the exact fixed character cell grid
                         // so wide CJK glyphs, bold runs, and right-edge TUI scrollbars stay aligned.
@@ -1125,9 +1290,85 @@ pub fn render_terminal_view(
                 ui.ctx()
                     .data_mut(|d| d.insert_temp(search_id, search_state));
 
-                // Floating "回到底部" pill when viewing scrollback history
+                // Floating bottom-right controls:
+                // - Mobile mode: terminal card stays clean by default; only show `复制`/`完成`
+                //   while text-selection mode is active, or `↓ 到底` when viewing scrollback.
+                // - Desktop mode: `↓ 回到底部` pill when viewing scrollback history.
                 let sb_offset = term.scrollback_offset();
-                if sb_offset > 0 && !modal_open {
+                if mobile_canvas_only && !modal_open {
+                    let mobile_select_mode = is_mobile_select_mode();
+                    if mobile_select_mode {
+                        let bar_w = if selection.is_some() { 108.0 } else { 56.0 };
+                        let pill_pos =
+                            egui::pos2(area_rect.max.x - bar_w - 4.0, area_rect.max.y - 32.0);
+                        egui::Area::new(ui.scope_id().with(("terminal-mobile-pill", session_salt)))
+                            .fixed_pos(pill_pos)
+                            .order(egui::Order::Foreground)
+                            .show(ui.ctx(), |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if selection.is_some()
+                                        && ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("复制")
+                                                        .size(11.5)
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(Color32::from_rgb(0, 122, 255))
+                                                .corner_radius(CornerRadius::same(12))
+                                                .min_size(vec2(48.0, 26.0)),
+                                            )
+                                            .clicked()
+                                    {
+                                        auto_copy_selection = true;
+                                        suppress_tui_mouse = true;
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("完成")
+                                                    .size(11.5)
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(Color32::from_rgba_unmultiplied(58, 58, 62, 235))
+                                            .corner_radius(CornerRadius::same(12))
+                                            .min_size(vec2(52.0, 26.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        set_mobile_select_mode(false);
+                                        selection = None;
+                                        drag_state = None;
+                                        suppress_tui_mouse = true;
+                                    }
+                                });
+                            });
+                    } else if sb_offset > 0 {
+                        let pill_pos = egui::pos2(area_rect.max.x - 86.0, area_rect.max.y - 32.0);
+                        egui::Area::new(ui.scope_id().with(("terminal-mobile-pill", session_salt)))
+                            .fixed_pos(pill_pos)
+                            .order(egui::Order::Foreground)
+                            .show(ui.ctx(), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(format!("↓ 到底 +{sb_offset}"))
+                                                .size(11.0)
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(Color32::from_rgb(0, 122, 255))
+                                        .corner_radius(CornerRadius::same(12))
+                                        .min_size(vec2(78.0, 26.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    term.reset_scrollback();
+                                    suppress_tui_mouse = true;
+                                }
+                            });
+                    }
+                } else if sb_offset > 0 && !modal_open {
                     let pill_pos = egui::pos2(area_rect.max.x - 156.0, area_rect.max.y - 36.0);
                     egui::Area::new(ui.scope_id().with(("terminal-scroll-bottom", session_salt)))
                         .fixed_pos(pill_pos)
@@ -1287,31 +1528,33 @@ pub fn render_terminal_view(
                 }
             });
 
-        // Bottom Doubao-style multimodal composer
-        ui.painter().hline(
-            ui.available_rect_before_wrap().x_range(),
-            ui.cursor().top(),
-            Stroke::new(1.0, theme::border()),
-        );
-        let composer_out = composer::render_composer(
-            ui,
-            &mut composer_state,
-            session_salt,
-            composer_input_id,
-            modal_open,
-            format_terminal_file_path,
-            read_system_clipboard_text,
-            save_system_clipboard_image_to_temp_png,
-        );
-        if composer_out.has_focus {
-            *terminal_focused = false;
-        }
-        if let Some(payload) = composer_out.submit_payload
-            && let Some(term) = session.terminal.as_mut()
-        {
-            term.reset_scrollback();
-            let _ = term.send_paste(&payload);
-            let _ = term.send(b"\r");
+        // Bottom Doubao-style multimodal composer (desktop mode only; Mobile UI renders its own pop-up input sheet)
+        if !mobile_canvas_only {
+            ui.painter().hline(
+                ui.available_rect_before_wrap().x_range(),
+                ui.cursor().top(),
+                Stroke::new(1.0, theme::border()),
+            );
+            let composer_out = composer::render_composer(
+                ui,
+                &mut composer_state,
+                session_salt,
+                composer_input_id,
+                modal_open,
+                format_terminal_file_path,
+                read_system_clipboard_text,
+                save_system_clipboard_image_to_temp_png,
+            );
+            if composer_out.has_focus {
+                *terminal_focused = false;
+            }
+            if let Some(payload) = composer_out.submit_payload
+                && let Some(term) = session.terminal.as_mut()
+            {
+                term.reset_scrollback();
+                let _ = term.send_paste(&payload);
+                let _ = term.send(b"\r");
+            }
         }
     });
 
@@ -1595,7 +1838,7 @@ fn paste_clipboard_into_terminal(
     save_system_clipboard_image_to_temp_png()
 }
 
-fn format_terminal_file_path(path: &std::path::Path) -> String {
+pub(crate) fn format_terminal_file_path(path: &std::path::Path) -> String {
     let s = path.to_string_lossy();
     if s.chars()
         .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '\\' | '(' | ')' | '&' | ';' | '$' | '`'))
