@@ -108,7 +108,7 @@ pub fn render_modals(
                     ui.add(
                         TextEdit::singleline(name)
                             .desired_width(f32::INFINITY)
-                            .hint_text("例如：Agent Console"),
+                            .hint_text("例如：fun-copilot-cli"),
                     );
                     ui.add_space(12.0);
 

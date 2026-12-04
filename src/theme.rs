@@ -549,8 +549,8 @@ mod tests {
     #[test]
     fn abbreviates_home_directory() {
         if let Ok(home) = std::env::var("HOME") {
-            let sub = Path::new(&home).join("workspace/wave-native");
-            assert_eq!(abbreviate_home(&sub), "~/workspace/wave-native");
+            let sub = Path::new(&home).join("workspace/fun-copilot-cli");
+            assert_eq!(abbreviate_home(&sub), "~/workspace/fun-copilot-cli");
         }
     }
 

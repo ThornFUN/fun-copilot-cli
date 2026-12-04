@@ -20,7 +20,7 @@ fn main() -> eframe::Result {
     };
 
     eframe::run_native(
-        "Agent Console",
+        "fun-copilot-cli",
         options,
         Box::new(|context| Ok(Box::new(AgentConsoleApp::new(context)))),
     )

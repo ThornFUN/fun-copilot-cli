@@ -226,7 +226,7 @@ impl WorkspaceStore {
         Self {
             path: base
                 .join(".config")
-                .join("agent-console")
+                .join("fun-copilot-cli")
                 .join("workspace.json"),
         }
     }
@@ -237,7 +237,19 @@ impl WorkspaceStore {
     }
 
     pub fn load(&self, fallback_dir: PathBuf) -> WorkspaceState {
-        let Ok(raw) = fs::read_to_string(&self.path) else {
+        let raw = fs::read_to_string(&self.path).or_else(|_| {
+            // Migrate transparently from legacy ~/.config/agent-console/workspace.json if present
+            let legacy = self
+                .path
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|cfg| cfg.join("agent-console").join("workspace.json"));
+            match legacy {
+                Some(legacy_path) => fs::read_to_string(legacy_path),
+                None => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            }
+        });
+        let Ok(raw) = raw else {
             return WorkspaceState::default_with_dir(fallback_dir);
         };
         let Ok(mut state) = serde_json::from_str::<WorkspaceState>(&raw) else {
@@ -336,7 +348,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let file = std::env::temp_dir().join(format!("agent-console-test-{unique}.json"));
+        let file = std::env::temp_dir().join(format!("fun-copilot-cli-test-{unique}.json"));
         let store = WorkspaceStore::with_path(file.clone());
 
         let mut state = WorkspaceState::default_with_dir(PathBuf::from("/tmp/demo"));

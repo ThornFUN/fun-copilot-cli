@@ -61,7 +61,7 @@ impl TerminalSession {
             .map_err(|error| format!("打开终端写入器失败：{error}"))?;
         let (sender, receiver) = mpsc::channel();
         thread::Builder::new()
-            .name("agent-console-pty-reader".to_string())
+            .name("fun-copilot-cli-pty-reader".to_string())
             .spawn(move || {
                 let mut buffer = [0; 8192];
                 loop {

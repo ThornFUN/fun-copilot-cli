@@ -547,7 +547,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let file = std::env::temp_dir().join(format!("agent-console-doc-{unique}.md"));
+        let file = std::env::temp_dir().join(format!("fun-copilot-cli-doc-{unique}.md"));
         std::fs::write(&file, "# Hello").expect("initial write should succeed");
 
         let mut doc = load_document(&file, std::env::temp_dir().as_path(), &HashMap::new())

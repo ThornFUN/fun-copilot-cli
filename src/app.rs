@@ -38,7 +38,11 @@ impl AgentConsoleApp {
         theme::apply_theme(&cc.egui_ctx);
 
         let store = WorkspaceStore::default_store();
-        let fallback_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let fallback_dir = std::env::current_dir()
+            .ok()
+            .filter(|p| p != std::path::Path::new("/"))
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("."));
         let mut state = store.load(fallback_dir);
         state.layout.clamp();
 

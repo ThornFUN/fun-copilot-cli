@@ -829,7 +829,7 @@ mod tests {
             .expect("system clock should be valid")
             .as_nanos();
         let path =
-            std::env::temp_dir().join(format!("wave-native-git-{}-{suffix}", std::process::id()));
+            std::env::temp_dir().join(format!("fun-copilot-cli-git-{}-{suffix}", std::process::id()));
         fs::create_dir_all(&path).expect("test repository directory should be created");
         let _repository = TestRepository(path.clone());
 
@@ -837,7 +837,7 @@ mod tests {
         run_git(&path, &["config", "user.name", "Wave Native Test"]);
         run_git(
             &path,
-            &["config", "user.email", "wave-native@example.invalid"],
+            &["config", "user.email", "fun-copilot-cli@example.invalid"],
         );
         fs::write(path.join("note.txt"), "before\n").expect("test file should be written");
         run_git(&path, &["add", "note.txt"]);

@@ -1,4 +1,4 @@
-# Agent Console (`wave-native`)
+# fun-copilot-cli
 
 A native Rust (`eframe` / `egui`) dark-mode desktop workbench built around projects, interactive local PTY sessions, Git inspection, and multi-tab file editing.
 
@@ -18,7 +18,7 @@ The Git view requires `git` on `PATH`. Each session spawns a real local PTY shel
 - **Terminal View**: Interactive PTY shell (`portable-pty` + `vt100`) with ANSI colors, cursor rendering, keyboard forwarding, shell restart, and `autopilot` / `allow-all` mode indicators.
 - **Git 3-Pane View**: Branch/tag filter, search bar, two draggable clamped splitters (`160–360px` / `240–620px`), vertical indented reference tree (HEAD / Local / Remote / Tags), commit graph list, vertical indented changed-file tree with directory file counts, structured `[Key]:{Value}` + `Co-authored-by` metadata, and inline diff viewer.
 - **Files 2-Pane View**: Project breadcrumb, draggable clamped splitter (`180–480px`), lazy collapsible file tree with Git working-tree status badges, multi-tab code/text editor with dirty indicators and `Cmd+S` / button save, Markdown rendered preview/edit toggle, and image preview (PNG, JPEG, GIF, WebP).
-- **Unified Project Linkage & Persistence**: Switching projects or sessions keeps Terminal, Git, and Files strictly synchronized with lazy per-project caches. Projects, sessions, collapse state, and panel widths persist automatically to `~/.config/agent-console/workspace.json`.
+- **Unified Project Linkage & Persistence**: Switching projects or sessions keeps Terminal, Git, and Files strictly synchronized with lazy per-project caches. Projects, sessions, collapse state, and panel widths persist automatically to `~/.config/fun-copilot-cli/workspace.json`.
 
 ## Module Architecture
 
