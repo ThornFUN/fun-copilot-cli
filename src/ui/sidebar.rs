@@ -53,9 +53,9 @@ pub fn render_sidebar(
     let mut actions = Vec::new();
 
     Frame::new()
-        .fill(theme::BG_SURFACE)
+        .fill(theme::bg_surface())
         .corner_radius(CornerRadius::same(theme::RADIUS_XL))
-        .stroke(Stroke::new(1.0, theme::BORDER))
+        .stroke(Stroke::new(1.0, theme::border()))
         .inner_margin(Margin::ZERO)
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
@@ -69,7 +69,7 @@ pub fn render_sidebar(
                                 RichText::new("Projects")
                                     .size(15.0)
                                     .strong()
-                                    .color(theme::TEXT_PRIMARY),
+                                    .color(theme::text_primary()),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if icon_action_button(ui, Icon::MessagePlus, "新建会话").clicked() {
@@ -88,9 +88,9 @@ pub fn render_sidebar(
 
                         // Search bar
                         Frame::new()
-                            .fill(theme::BG_INSET)
+                            .fill(theme::bg_inset())
                             .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-                            .stroke(Stroke::new(1.0, theme::BORDER))
+                            .stroke(Stroke::new(1.0, theme::border()))
                             .inner_margin(Margin::symmetric(10, 6))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
@@ -100,7 +100,7 @@ pub fn render_sidebar(
                                         ui.painter(),
                                         icon_rect,
                                         Icon::Search,
-                                        theme::TEXT_MUTED,
+                                        theme::text_muted(),
                                     );
                                     ui.add(
                                         TextEdit::singleline(search_query)
@@ -109,7 +109,7 @@ pub fn render_sidebar(
                                             .font(FontId::proportional(12.5))
                                             .hint_text(
                                                 RichText::new("搜索项目或会话...")
-                                                    .color(theme::TEXT_MUTED),
+                                                    .color(theme::text_muted()),
                                             ),
                                     );
                                 });
@@ -191,7 +191,7 @@ pub fn render_sidebar(
                                                 "未找到匹配的项目或会话"
                                             })
                                             .size(12.5)
-                                            .color(theme::TEXT_MUTED),
+                                            .color(theme::text_muted()),
                                         );
                                     });
                                 }
@@ -340,11 +340,11 @@ fn render_project_group(
     let is_dragging_self = matches!(active_drag, Some(DragItem::Project { from }) if *from == project_idx);
 
     let bg = if is_dragging_self {
-        theme::ACCENT_BG
+        theme::accent_bg()
     } else if is_active_project {
-        theme::BG_ELEVATED
+        theme::bg_elevated()
     } else if response.hovered() && active_drag.is_none() {
-        theme::BG_HOVER
+        theme::bg_hover()
     } else {
         Color32::TRANSPARENT
     };
@@ -354,7 +354,7 @@ fn render_project_group(
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(theme::RADIUS_MD),
-            Stroke::new(1.0, theme::BORDER_STRONG),
+            Stroke::new(1.0, theme::border_strong()),
             egui::StrokeKind::Inside,
         );
     }
@@ -367,7 +367,7 @@ fn render_project_group(
         ui.scope_id().with(("proj-toggle", project_idx)),
         Sense::click(),
     );
-    theme::paint_chevron(ui.painter(), chevron_center, !collapsed, theme::TEXT_MUTED);
+    theme::paint_chevron(ui.painter(), chevron_center, !collapsed, theme::text_muted());
 
     let folder_rect = egui::Rect::from_center_size(
         egui::pos2(rect.left() + 31.0, rect.top() + 15.0),
@@ -378,9 +378,9 @@ fn render_project_group(
         folder_rect,
         Icon::Folder,
         if is_active_project {
-            theme::BLUE
+            theme::blue()
         } else {
-            theme::TEXT_SECONDARY
+            theme::text_secondary()
         },
     );
 
@@ -391,13 +391,13 @@ fn render_project_group(
         vec2(22.0, 16.0),
     );
     ui.painter()
-        .rect_filled(badge_rect, CornerRadius::same(8), theme::BG_INSET);
+        .rect_filled(badge_rect, CornerRadius::same(8), theme::bg_inset());
     ui.painter().text(
         badge_rect.center(),
         Align2::CENTER_CENTER,
         count_text,
         FontId::proportional(11.0),
-        theme::TEXT_MUTED,
+        theme::text_muted(),
     );
 
     // Project name (single line truncated)
@@ -410,7 +410,7 @@ fn render_project_group(
         Align2::LEFT_CENTER,
         display_name,
         name_font,
-        theme::TEXT_PRIMARY,
+        theme::text_primary(),
     );
 
     // Monospace abbreviated directory on second line
@@ -424,7 +424,7 @@ fn render_project_group(
         Align2::LEFT_CENTER,
         display_dir,
         dir_font,
-        theme::TEXT_MUTED,
+        theme::text_muted(),
     );
 
     if !force_expand && response.drag_started() && !chevron_resp.hovered() {
@@ -510,9 +510,9 @@ fn render_session_row(
     );
 
     let bg = if is_dragging_self || is_active {
-        theme::ACCENT_BG
+        theme::accent_bg()
     } else if response.hovered() && current_drag.is_none() {
-        theme::BG_HOVER
+        theme::bg_hover()
     } else {
         Color32::TRANSPARENT
     };
@@ -522,7 +522,7 @@ fn render_session_row(
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(theme::RADIUS_SM),
-            Stroke::new(1.0, theme::ACCENT_BORDER),
+            Stroke::new(1.0, theme::accent_border()),
             egui::StrokeKind::Inside,
         );
     }
@@ -531,19 +531,19 @@ fn render_session_row(
 
     // 1. Status dot
     let dot_color = match status {
-        SessionStatus::Ready => theme::GREEN,
-        SessionStatus::Processing { .. } => theme::ORANGE,
+        SessionStatus::Ready => theme::green(),
+        SessionStatus::Processing { .. } => theme::orange(),
     };
     ui.painter()
         .circle_filled(egui::pos2(rect.left() + 12.0, center_y), 3.5, dot_color);
 
     // 3. Status badge on right
     let (badge_text, badge_fg, badge_bg, progress_pct) = match status {
-        SessionStatus::Ready => ("✓ 就绪".to_string(), theme::GREEN, theme::GREEN_BG, None),
+        SessionStatus::Ready => ("✓ 就绪".to_string(), theme::green(), theme::green_bg(), None),
         SessionStatus::Processing { progress } => (
             format!("处理中 {progress}%"),
-            theme::ORANGE,
-            theme::ORANGE_BG,
+            theme::orange(),
+            theme::orange_bg(),
             Some(progress),
         ),
     };
@@ -579,9 +579,9 @@ fn render_session_row(
         display_title,
         title_font,
         if is_active {
-            theme::TEXT_PRIMARY
+            theme::text_primary()
         } else {
-            theme::TEXT_SECONDARY
+            theme::text_secondary()
         },
     );
 
@@ -592,11 +592,11 @@ fn render_session_row(
             egui::pos2(rect.right() - 10.0, rect.bottom() - 3.0),
         );
         ui.painter()
-            .rect_filled(bar_rect, CornerRadius::same(2), theme::BG_INSET);
+            .rect_filled(bar_rect, CornerRadius::same(2), theme::bg_inset());
         let fill_w = bar_rect.width() * (f32::from(pct.min(100)) / 100.0);
         let fill_rect = egui::Rect::from_min_size(bar_rect.min, vec2(fill_w, bar_rect.height()));
         ui.painter()
-            .rect_filled(fill_rect, CornerRadius::same(2), theme::ORANGE);
+            .rect_filled(fill_rect, CornerRadius::same(2), theme::orange());
     }
 
     if response.drag_started()
@@ -654,42 +654,42 @@ fn compute_drop_target(
 fn paint_drop_indicator(painter: &egui::Painter, x_range: egui::Rangef, y: f32) {
     let left = egui::pos2(x_range.min + 4.0, y);
     let right = egui::pos2(x_range.max - 4.0, y);
-    painter.line_segment([left, right], Stroke::new(2.0, theme::ACCENT));
-    painter.circle_filled(left, 3.0, theme::ACCENT);
-    painter.circle_filled(right, 3.0, theme::ACCENT);
+    painter.line_segment([left, right], Stroke::new(2.0, theme::accent()));
+    painter.circle_filled(left, 3.0, theme::accent());
+    painter.circle_filled(right, 3.0, theme::accent());
 }
 
 fn paint_drag_ghost(ctx: &egui::Context, ghost_id: egui::Id, pointer: egui::Pos2, label: &str) {
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, ghost_id));
     let font = FontId::proportional(12.0);
     let truncated = theme::truncate_text_to_width(&painter, label, font.clone(), 180.0);
-    let galley = painter.layout_no_wrap(truncated, font, theme::TEXT_PRIMARY);
+    let galley = painter.layout_no_wrap(truncated, font, theme::text_primary());
     let pad = vec2(10.0, 6.0);
     let size = galley.size() + pad * 2.0;
     let rect = egui::Rect::from_min_size(pointer + vec2(14.0, 10.0), size);
-    painter.rect_filled(rect, CornerRadius::same(6), theme::BG_ELEVATED);
+    painter.rect_filled(rect, CornerRadius::same(6), theme::bg_elevated());
     painter.rect_stroke(
         rect,
         CornerRadius::same(6),
-        Stroke::new(1.0, theme::ACCENT),
+        Stroke::new(1.0, theme::accent()),
         egui::StrokeKind::Inside,
     );
-    painter.galley(rect.min + pad, galley, theme::TEXT_PRIMARY);
+    painter.galley(rect.min + pad, galley, theme::text_primary());
 }
 
 fn icon_action_button(ui: &mut Ui, icon: Icon, tooltip: &str) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
     let bg = if response.hovered() {
-        theme::BG_HOVER
+        theme::bg_hover()
     } else {
-        theme::BG_INSET
+        theme::bg_inset()
     };
     ui.painter()
         .rect_filled(rect, CornerRadius::same(theme::RADIUS_SM), bg);
     ui.painter().rect_stroke(
         rect,
         CornerRadius::same(theme::RADIUS_SM),
-        Stroke::new(1.0, theme::BORDER),
+        Stroke::new(1.0, theme::border()),
         egui::StrokeKind::Inside,
     );
     theme::paint_icon(
@@ -697,9 +697,9 @@ fn icon_action_button(ui: &mut Ui, icon: Icon, tooltip: &str) -> egui::Response 
         rect.shrink(6.0),
         icon,
         if response.hovered() {
-            theme::TEXT_PRIMARY
+            theme::text_primary()
         } else {
-            theme::TEXT_SECONDARY
+            theme::text_secondary()
         },
     );
     response.on_hover_text(tooltip)
@@ -710,7 +710,7 @@ fn paint_divider(ui: &mut Ui) {
     ui.painter().hline(
         rect.x_range(),
         ui.cursor().top(),
-        Stroke::new(1.0, theme::BORDER),
+        Stroke::new(1.0, theme::border()),
     );
     ui.add_space(1.0);
 }

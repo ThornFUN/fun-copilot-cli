@@ -79,10 +79,10 @@ fn paint_terminal_run(
     job.append(text, 0.0, terminal_glyph_format(style, font));
     let galley = ui.fonts_mut(|f| f.layout_job(job));
     if style.bold {
-        painter.galley(pos, galley.clone(), theme::TEXT_PRIMARY);
-        painter.galley(egui::pos2(pos.x + 0.45, pos.y), galley, theme::TEXT_PRIMARY);
+        painter.galley(pos, galley.clone(), theme::text_primary());
+        painter.galley(egui::pos2(pos.x + 0.45, pos.y), galley, theme::text_primary());
     } else {
-        painter.galley(pos, galley, theme::TEXT_PRIMARY);
+        painter.galley(pos, galley, theme::text_primary());
     }
 }
 
@@ -199,8 +199,8 @@ fn paint_terminal_row(
             continue;
         }
         let span = if cell.is_wide() { 2u16 } else { 1u16 }.min(pty_cols.saturating_sub(col));
-        let style = terminal::terminal_cell_style(cell, theme::TEXT_PRIMARY, theme::BG_TERMINAL);
-        if style.background != theme::BG_TERMINAL {
+        let style = terminal::terminal_cell_style(cell, theme::text_primary(), theme::bg_terminal());
+        if style.background != theme::bg_terminal() {
             match bg_run {
                 Some((start, end, color)) if end == col && color == style.background => {
                     bg_run = Some((start, col + span, color));
@@ -272,7 +272,7 @@ fn paint_terminal_row(
             continue;
         }
         let span = if cell.is_wide() { 2u16 } else { 1u16 }.min(pty_cols.saturating_sub(col));
-        let style = terminal::terminal_cell_style(cell, theme::TEXT_PRIMARY, theme::BG_TERMINAL);
+        let style = terminal::terminal_cell_style(cell, theme::text_primary(), theme::bg_terminal());
 
         if style.underline {
             let fg = terminal_foreground_color(style);
@@ -352,14 +352,14 @@ fn paint_terminal_row(
             let draw_x = slot_x + ((slot_w - galley.size().x) * 0.5).max(0.0);
             let draw_pos = egui::pos2(draw_x, y);
             if style.bold {
-                painter.galley(draw_pos, galley.clone(), theme::TEXT_PRIMARY);
+                painter.galley(draw_pos, galley.clone(), theme::text_primary());
                 painter.galley(
                     egui::pos2(draw_pos.x + 0.45, draw_pos.y),
                     galley,
-                    theme::TEXT_PRIMARY,
+                    theme::text_primary(),
                 );
             } else {
-                painter.galley(draw_pos, galley, theme::TEXT_PRIMARY);
+                painter.galley(draw_pos, galley, theme::text_primary());
             }
         }
     }
@@ -408,7 +408,7 @@ pub fn render_terminal_toolbar_controls(
             ui.label(
                 RichText::new(name)
                     .size(12.0)
-                    .color(theme::TEXT_MUTED),
+                    .color(theme::text_muted()),
             )
             .on_hover_text(full_path);
         }
@@ -434,13 +434,13 @@ pub fn render_terminal_view(
                 ui.label(
                     RichText::new("当前项目暂无活动会话")
                         .size(15.0)
-                        .color(theme::TEXT_SECONDARY),
+                        .color(theme::text_secondary()),
                 );
                 ui.add_space(10.0);
                 if ui
                     .add(
                         egui::Button::new(RichText::new("+ 新建会话").color(Color32::WHITE))
-                            .fill(theme::ACCENT)
+                            .fill(theme::accent())
                             .corner_radius(CornerRadius::same(theme::RADIUS_SM)),
                     )
                     .clicked()
@@ -459,14 +459,14 @@ pub fn render_terminal_view(
         let inner_height = (body_height - 20.0).max(80.0);
 
         Frame::new()
-            .fill(theme::BG_TERMINAL)
+            .fill(theme::bg_terminal())
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
                 ui.set_min_size(vec2(ui.available_width(), inner_height));
                 ui.set_max_height(inner_height);
 
                 if let Some(err) = terminal_error {
-                    ui.label(RichText::new(err).color(theme::RED).size(12.5));
+                    ui.label(RichText::new(err).color(theme::red()).size(12.5));
                     ui.add_space(6.0);
                 }
 
@@ -474,7 +474,7 @@ pub fn render_terminal_view(
                     ui.label(
                         RichText::new("正在初始化终端会话...")
                             .monospace()
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::text_muted()),
                     );
                     return;
                 };
@@ -689,7 +689,7 @@ pub fn render_terminal_view(
                         // Paint text selection highlight overlay
                         if let Some(sel) = selection {
                             let ((r0, c0), (r1, c1)) = sel.ordered();
-                            let sel_fill = theme::ACCENT.gamma_multiply(0.35);
+                            let sel_fill = theme::accent().gamma_multiply(0.35);
                             for row in r0..=r1 {
                                 let start_col = if row == r0 { c0 as usize } else { 0 };
                                 let end_col = if row == r1 {
@@ -726,7 +726,7 @@ pub fn render_terminal_view(
                                         f.layout_no_wrap(
                                             ime_preedit.clone(),
                                             font.clone(),
-                                            theme::TEXT_PRIMARY,
+                                            theme::text_primary(),
                                         )
                                     });
                                     let preedit_w = preedit_galley.size().x.max(char_width);
@@ -734,16 +734,16 @@ pub fn render_terminal_view(
                                         egui::pos2(cx, cy),
                                         vec2(preedit_w + 4.0, row_height),
                                     );
-                                    painter.rect_filled(preedit_rect, 2.0, theme::BG_INSET);
+                                    painter.rect_filled(preedit_rect, 2.0, theme::bg_inset());
                                     painter.galley(
                                         egui::pos2(cx + 2.0, cy),
                                         preedit_galley,
-                                        theme::TEXT_PRIMARY,
+                                        theme::text_primary(),
                                     );
                                     painter.hline(
                                         preedit_rect.x_range(),
                                         preedit_rect.max.y - 1.0,
-                                        Stroke::new(1.5, theme::ACCENT),
+                                        Stroke::new(1.5, theme::accent()),
                                     );
                                     ime_cursor_rect = egui::Rect::from_min_size(
                                         egui::pos2(preedit_rect.max.x, cy),
@@ -753,7 +753,7 @@ pub fn render_terminal_view(
                                     painter.rect_filled(
                                         cursor_rect,
                                         1.0,
-                                        theme::ACCENT.gamma_multiply(0.55),
+                                        theme::accent().gamma_multiply(0.55),
                                     );
                                 }
                             }
@@ -777,7 +777,7 @@ pub fn render_terminal_view(
                         let galley = painter.layout_no_wrap(
                             "✓ 已复制".to_string(),
                             toast_font,
-                            theme::GREEN,
+                            theme::green(),
                         );
                         let pad = vec2(10.0, 5.0);
                         let size = galley.size() + pad * 2.0;
@@ -785,14 +785,14 @@ pub fn render_terminal_view(
                             egui::pos2(area_rect.max.x - size.x - 8.0, area_rect.min.y + 6.0),
                             size,
                         );
-                        painter.rect_filled(toast_rect, CornerRadius::same(6), theme::BG_ELEVATED);
+                        painter.rect_filled(toast_rect, CornerRadius::same(6), theme::bg_elevated());
                         painter.rect_stroke(
                             toast_rect,
                             CornerRadius::same(6),
-                            Stroke::new(1.0, theme::GREEN.gamma_multiply(0.5)),
+                            Stroke::new(1.0, theme::green().gamma_multiply(0.5)),
                             egui::StrokeKind::Inside,
                         );
-                        painter.galley(toast_rect.min + pad, galley, theme::GREEN);
+                        painter.galley(toast_rect.min + pad, galley, theme::green());
                         ui.ctx()
                             .request_repaint_after(std::time::Duration::from_millis(200));
                     } else {

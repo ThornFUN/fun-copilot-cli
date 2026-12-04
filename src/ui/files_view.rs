@@ -39,7 +39,7 @@ pub fn render_files_toolbar_controls(
         RichText::new(breadcrumb)
             .monospace()
             .size(11.5)
-            .color(theme::TEXT_SECONDARY),
+            .color(theme::text_secondary()),
     )
     .on_hover_text(full_path);
 
@@ -70,21 +70,39 @@ pub fn render_files_toolbar_controls(
         if theme::toolbar_icon_button(ui, Icon::CollapseAll, "全部折叠") {
             cache.collapse_all();
         }
+        if cache.active_doc.is_some() {
+            ui.add_space(2.0);
+            if theme::toolbar_icon_button(ui, Icon::Locate, "定位到当前打开的文件") {
+                cache.locate_active_file();
+            }
+        }
         ui.add_space(2.0);
         if theme::toolbar_icon_button(ui, Icon::Refresh, "刷新文件树") {
             cache.refresh();
         }
 
         if let Some(doc) = cache.active_doc_mut()
-            && matches!(doc.kind, DocumentKind::Markdown)
+            && matches!(
+                doc.kind,
+                DocumentKind::Markdown
+                    | DocumentKind::Html
+                    | DocumentKind::Mermaid
+                    | DocumentKind::Svg
+            )
         {
             ui.add_space(4.0);
-            let (icon, tip) = if doc.markdown_preview {
-                (Icon::Edit, "切换 Markdown 编辑")
-            } else {
-                (Icon::Eye, "切换 Markdown 预览")
+            let label = match doc.kind {
+                DocumentKind::Html => "HTML",
+                DocumentKind::Mermaid => "图表",
+                DocumentKind::Svg => "SVG",
+                _ => "Markdown",
             };
-            if theme::toolbar_icon_button_accent(ui, icon, tip, !doc.markdown_preview) {
+            let (icon, tip) = if doc.markdown_preview {
+                (Icon::Edit, format!("切换 {label} 编辑"))
+            } else {
+                (Icon::Eye, format!("切换 {label} 预览"))
+            };
+            if theme::toolbar_icon_button_accent(ui, icon, &tip, !doc.markdown_preview) {
                 doc.markdown_preview = !doc.markdown_preview;
             }
         }
@@ -114,11 +132,11 @@ pub fn render_files_view(
 
         if let Some(err) = &cache.error {
             Frame::new()
-                .fill(theme::RED_BG)
+                .fill(theme::red_bg())
                 .inner_margin(Margin::symmetric(14, 6))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.label(RichText::new(err).size(12.0).color(theme::RED));
+                    ui.label(RichText::new(err).size(12.0).color(theme::red()));
                 });
         }
 
@@ -172,6 +190,8 @@ pub fn render_files_view(
 fn render_file_tree_pane(ui: &mut Ui, cache: &mut ProjectFilesCache, height: f32) {
     let mut toggle_dir: Option<PathBuf> = None;
     let mut open_file: Option<PathBuf> = None;
+    let scroll_target = cache.pending_scroll_to_path.clone();
+    let mut scrolled_to_target = false;
 
     ScrollArea::vertical()
         .id_salt("files-project-tree-scroll")
@@ -185,6 +205,8 @@ fn render_file_tree_pane(ui: &mut Ui, cache: &mut ProjectFilesCache, height: f32
                         node,
                         0,
                         cache.selected_path.as_ref(),
+                        scroll_target.as_ref(),
+                        &mut scrolled_to_target,
                         &mut toggle_dir,
                         &mut open_file,
                     );
@@ -192,6 +214,9 @@ fn render_file_tree_pane(ui: &mut Ui, cache: &mut ProjectFilesCache, height: f32
             });
         });
 
+    if scrolled_to_target {
+        cache.pending_scroll_to_path = None;
+    }
     if let Some(dir) = toggle_dir {
         cache.toggle_dir(&dir);
     }
@@ -200,22 +225,29 @@ fn render_file_tree_pane(ui: &mut Ui, cache: &mut ProjectFilesCache, height: f32
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_tree_node(
     ui: &mut Ui,
     node: &FileTreeNode,
     depth: usize,
     selected_path: Option<&PathBuf>,
+    scroll_target: Option<&PathBuf>,
+    scrolled_to_target: &mut bool,
     toggle_dir: &mut Option<PathBuf>,
     open_file: &mut Option<PathBuf>,
 ) {
     let selected = selected_path == Some(&node.path);
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(vec2(width, 25.0), Sense::click());
+    if scroll_target == Some(&node.path) {
+        response.scroll_to_me(Some(Align::Center));
+        *scrolled_to_target = true;
+    }
 
     let bg = if selected {
-        theme::ACCENT_BG
+        theme::accent_bg()
     } else if response.hovered() {
-        theme::BG_HOVER
+        theme::bg_hover()
     } else {
         Color32::TRANSPARENT
     };
@@ -228,19 +260,19 @@ fn render_tree_node(
             ui.painter(),
             egui::pos2(rect.left() + indent + 4.0, rect.center().y),
             !node.collapsed,
-            theme::TEXT_MUTED,
+            theme::text_muted(),
         );
         let folder = egui::Rect::from_center_size(
             egui::pos2(rect.left() + indent + 18.0, rect.center().y),
             vec2(12.0, 12.0),
         );
-        theme::paint_icon(ui.painter(), folder, Icon::Folder, theme::TEXT_SECONDARY);
+        theme::paint_icon(ui.painter(), folder, Icon::Folder, theme::text_secondary());
     } else {
         let file_rect = egui::Rect::from_center_size(
             egui::pos2(rect.left() + indent + 16.0, rect.center().y),
             vec2(11.0, 11.0),
         );
-        theme::paint_icon(ui.painter(), file_rect, Icon::File, theme::TEXT_MUTED);
+        theme::paint_icon(ui.painter(), file_rect, Icon::File, theme::text_muted());
     }
 
     let name_x = rect.left() + indent + 29.0;
@@ -253,9 +285,9 @@ fn render_tree_node(
         display,
         font,
         if selected {
-            theme::TEXT_PRIMARY
+            theme::text_primary()
         } else {
-            theme::TEXT_SECONDARY
+            theme::text_secondary()
         },
     );
 
@@ -279,7 +311,16 @@ fn render_tree_node(
 
     if node.is_dir && !node.collapsed {
         for child in &node.children {
-            render_tree_node(ui, child, depth + 1, selected_path, toggle_dir, open_file);
+            render_tree_node(
+                ui,
+                child,
+                depth + 1,
+                selected_path,
+                scroll_target,
+                scrolled_to_target,
+                toggle_dir,
+                open_file,
+            );
         }
     }
 }
@@ -290,7 +331,7 @@ fn render_editor_pane(ui: &mut Ui, cache: &mut ProjectFilesCache, total_h: f32) 
             ui.label(
                 RichText::new("从左侧文件树选择文件开始查看或编辑")
                     .size(13.0)
-                    .color(theme::TEXT_MUTED),
+                    .color(theme::text_muted()),
             );
         });
         return;
@@ -301,7 +342,7 @@ fn render_editor_pane(ui: &mut Ui, cache: &mut ProjectFilesCache, total_h: f32) 
 
     // Multi-tab bar
     Frame::new()
-        .fill(theme::BG_SURFACE)
+        .fill(theme::bg_surface())
         .inner_margin(Margin::symmetric(8, 4))
         .show(ui, |ui| {
             ScrollArea::horizontal()
@@ -317,17 +358,17 @@ fn render_editor_pane(ui: &mut Ui, cache: &mut ProjectFilesCache, total_h: f32) 
                             };
                             Frame::new()
                                 .fill(if active {
-                                    theme::BG_TERMINAL
+                                    theme::bg_terminal()
                                 } else {
-                                    theme::BG_INSET
+                                    theme::bg_inset()
                                 })
                                 .corner_radius(CornerRadius::same(theme::RADIUS_SM))
                                 .stroke(Stroke::new(
                                     1.0,
                                     if active {
-                                        theme::ACCENT_BORDER
+                                        theme::accent_border()
                                     } else {
-                                        theme::BORDER
+                                        theme::border()
                                     },
                                 ))
                                 .inner_margin(Margin::symmetric(10, 4))
@@ -338,9 +379,9 @@ fn render_editor_pane(ui: &mut Ui, cache: &mut ProjectFilesCache, total_h: f32) 
                                                 egui::Label::new(
                                                     RichText::new(label).size(12.0).color(
                                                         if active {
-                                                            theme::TEXT_PRIMARY
+                                                            theme::text_primary()
                                                         } else {
-                                                            theme::TEXT_SECONDARY
+                                                            theme::text_secondary()
                                                         },
                                                     ),
                                                 )
@@ -356,7 +397,7 @@ fn render_editor_pane(ui: &mut Ui, cache: &mut ProjectFilesCache, total_h: f32) 
                                                 egui::Label::new(
                                                     RichText::new("×")
                                                         .size(13.0)
-                                                        .color(theme::TEXT_MUTED),
+                                                        .color(theme::text_muted()),
                                                 )
                                                 .sense(Sense::click()),
                                             )
@@ -383,11 +424,12 @@ fn render_editor_pane(ui: &mut Ui, cache: &mut ProjectFilesCache, total_h: f32) 
     ui.painter().hline(
         ui.available_rect_before_wrap().x_range(),
         ui.cursor().top(),
-        Stroke::new(1.0, theme::BORDER),
+        Stroke::new(1.0, theme::border()),
     );
 
     // Editor / Preview body
     let body_h = (total_h - 38.0).max(100.0);
+    let body_w = ui.available_width().max(200.0);
     let Some(doc) = cache.active_doc_mut() else {
         return;
     };
@@ -397,8 +439,10 @@ fn render_editor_pane(ui: &mut Ui, cache: &mut ProjectFilesCache, total_h: f32) 
         .max_height(body_h)
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            let inner_w = (body_w - 44.0).max(180.0);
             Frame::new().inner_margin(Margin::same(16)).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
                 match &doc.kind {
                     DocumentKind::Image(img) => {
                         let texture = doc.texture.get_or_insert_with(|| {
@@ -408,15 +452,30 @@ fn render_editor_pane(ui: &mut Ui, cache: &mut ProjectFilesCache, total_h: f32) 
                                 TextureOptions::LINEAR,
                             )
                         });
-                        let max_w = ui.available_width().min(900.0);
+                        let max_w = inner_w.min(960.0);
                         let size = texture.size_vec2();
                         let scale = if size.x > max_w { max_w / size.x } else { 1.0 };
-                        ui.image((texture.id(), size * scale));
+                        ui.centered_and_justified(|ui| {
+                            ui.image((texture.id(), size * scale));
+                        });
                     }
                     DocumentKind::Markdown if doc.markdown_preview => {
-                        files::render_markdown(ui, &doc.content);
+                        files::render_markdown(ui, &doc.content, doc.path.parent());
                     }
-                    DocumentKind::Markdown | DocumentKind::Text => {
+                    DocumentKind::Html if doc.markdown_preview => {
+                        files::render_html_preview(ui, doc);
+                    }
+                    DocumentKind::Mermaid if doc.markdown_preview => {
+                        files::render_mermaid_block(ui, &doc.content);
+                    }
+                    DocumentKind::Svg if doc.markdown_preview => {
+                        files::render_svg_preview(ui, &doc.content);
+                    }
+                    DocumentKind::Markdown
+                    | DocumentKind::Html
+                    | DocumentKind::Mermaid
+                    | DocumentKind::Svg
+                    | DocumentKind::Text => {
                         ui.add(
                             TextEdit::multiline(&mut doc.content)
                                 .font(FontId::monospace(13.0))

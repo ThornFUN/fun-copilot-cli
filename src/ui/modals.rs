@@ -83,7 +83,7 @@ pub fn render_modals(
         .show(ctx, |ui| {
             ui.allocate_exact_size(screen.size(), egui::Sense::click());
             ui.painter()
-                .rect_filled(screen, 0.0, Color32::from_black_alpha(150));
+                .rect_filled(screen, 0.0, theme::modal_backdrop());
         });
 
     let mut action = None;
@@ -103,7 +103,7 @@ pub fn render_modals(
                 .fixed_size([440.0, 220.0])
                 .frame(modal_frame())
                 .show(ctx, |ui| {
-                    ui.label(RichText::new("项目名称").size(12.5).color(theme::TEXT_SECONDARY));
+                    ui.label(RichText::new("项目名称").size(12.5).color(theme::text_secondary()));
                     ui.add_space(4.0);
                     ui.add(
                         TextEdit::singleline(name)
@@ -115,7 +115,7 @@ pub fn render_modals(
                     ui.label(
                         RichText::new("项目目录（本地路径）")
                             .size(12.5)
-                            .color(theme::TEXT_SECONDARY),
+                            .color(theme::text_secondary()),
                     );
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
@@ -139,7 +139,7 @@ pub fn render_modals(
 
                     if let Some(msg) = error.as_deref() {
                         ui.add_space(8.0);
-                        ui.label(RichText::new(msg).size(12.0).color(theme::RED));
+                        ui.label(RichText::new(msg).size(12.0).color(theme::red()));
                     }
 
                     ui.add_space(18.0);
@@ -183,7 +183,7 @@ pub fn render_modals(
                 .fixed_size([460.0, 290.0])
                 .frame(modal_frame())
                 .show(ctx, |ui| {
-                    ui.label(RichText::new("所属项目").size(12.5).color(theme::TEXT_SECONDARY));
+                    ui.label(RichText::new("所属项目").size(12.5).color(theme::text_secondary()));
                     ui.add_space(4.0);
                     let selected_name = projects
                         .get(*project_idx)
@@ -202,7 +202,7 @@ pub fn render_modals(
                     ui.label(
                         RichText::new("首句对话 / 会话标题")
                             .size(12.5)
-                            .color(theme::TEXT_SECONDARY),
+                            .color(theme::text_secondary()),
                     );
                     ui.add_space(4.0);
                     ui.add(
@@ -226,7 +226,7 @@ pub fn render_modals(
 
                     if let Some(msg) = error.as_deref() {
                         ui.add_space(8.0);
-                        ui.label(RichText::new(msg).size(12.0).color(theme::RED));
+                        ui.label(RichText::new(msg).size(12.0).color(theme::red()));
                     }
 
                     ui.add_space(16.0);
@@ -263,12 +263,12 @@ pub fn render_modals(
                 .fixed_size([380.0, 150.0])
                 .frame(modal_frame())
                 .show(ctx, |ui| {
-                    ui.label(RichText::new("新项目名称").size(12.5).color(theme::TEXT_SECONDARY));
+                    ui.label(RichText::new("新项目名称").size(12.5).color(theme::text_secondary()));
                     ui.add_space(6.0);
                     ui.add(TextEdit::singleline(name).desired_width(f32::INFINITY));
                     if let Some(msg) = error.as_deref() {
                         ui.add_space(6.0);
-                        ui.label(RichText::new(msg).size(12.0).color(theme::RED));
+                        ui.label(RichText::new(msg).size(12.0).color(theme::red()));
                     }
                     ui.add_space(16.0);
                     let enter_submitted = ctx.input(|i| i.key_pressed(egui::Key::Enter));
@@ -305,12 +305,12 @@ pub fn render_modals(
                 .fixed_size([380.0, 150.0])
                 .frame(modal_frame())
                 .show(ctx, |ui| {
-                    ui.label(RichText::new("新会话标题").size(12.5).color(theme::TEXT_SECONDARY));
+                    ui.label(RichText::new("新会话标题").size(12.5).color(theme::text_secondary()));
                     ui.add_space(6.0);
                     ui.add(TextEdit::singleline(title).desired_width(f32::INFINITY));
                     if let Some(msg) = error.as_deref() {
                         ui.add_space(6.0);
-                        ui.label(RichText::new(msg).size(12.0).color(theme::RED));
+                        ui.label(RichText::new(msg).size(12.0).color(theme::red()));
                     }
                     ui.add_space(16.0);
                     let enter_submitted = ctx.input(|i| i.key_pressed(egui::Key::Enter));
@@ -349,7 +349,7 @@ pub fn render_modals(
                     ui.label(
                         RichText::new("相对路径（基于当前项目根目录）")
                             .size(12.5)
-                            .color(theme::TEXT_SECONDARY),
+                            .color(theme::text_secondary()),
                     );
                     ui.add_space(6.0);
                     ui.add(
@@ -359,7 +359,7 @@ pub fn render_modals(
                     );
                     if let Some(msg) = error.as_deref() {
                         ui.add_space(6.0);
-                        ui.label(RichText::new(msg).size(12.0).color(theme::RED));
+                        ui.label(RichText::new(msg).size(12.0).color(theme::red()));
                     }
                     ui.add_space(16.0);
                     let enter_submitted = ctx.input(|i| i.key_pressed(egui::Key::Enter));
@@ -398,16 +398,16 @@ pub fn render_modals(
 
 fn modal_frame() -> Frame {
     Frame::new()
-        .fill(theme::BG_SURFACE)
+        .fill(theme::bg_surface())
         .corner_radius(CornerRadius::same(theme::RADIUS_LG))
-        .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+        .stroke(Stroke::new(1.0, theme::border_strong()))
         .inner_margin(Margin::same(18))
 }
 
 fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(
         egui::Button::new(RichText::new(label).color(Color32::WHITE).strong())
-            .fill(theme::ACCENT)
+            .fill(theme::accent())
             .corner_radius(CornerRadius::same(theme::RADIUS_SM))
             .min_size(egui::vec2(84.0, 28.0)),
     )

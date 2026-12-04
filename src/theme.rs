@@ -2,49 +2,209 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use egui::{Color32, Context, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
 
-// PRD Apple-style dark theme design tokens
-pub const BG_APP: Color32 = Color32::from_rgb(20, 21, 24); // #141518
-pub const BG_CANVAS: Color32 = BG_APP;
-pub const BG_SIDEBAR: Color32 = Color32::from_rgb(27, 28, 32); // #1b1c20
-pub const BG_SURFACE: Color32 = BG_SIDEBAR;
-pub const BG_SIDEBAR_HOVER: Color32 = Color32::from_rgb(36, 38, 43); // #24262b
-pub const BG_HOVER: Color32 = BG_SIDEBAR_HOVER;
-pub const BG_ELEVATED: Color32 = Color32::from_rgb(34, 36, 42);
-pub const BG_SIDEBAR_ACTIVE: Color32 = Color32::from_rgb(43, 95, 176); // #2b5fb0
-pub const BG_TERMINAL: Color32 = Color32::from_rgb(12, 13, 15); // #0c0d0f
-pub const BG_CODE_BLOCK: Color32 = Color32::from_rgb(10, 11, 13); // #0a0b0d
-pub const BG_INSET: Color32 = Color32::from_rgb(32, 34, 39); // #202227
-pub const BG_MODAL: Color32 = Color32::from_rgb(34, 35, 40); // #222328
+use crate::model::ThemeMode;
 
-pub const BORDER: Color32 = Color32::from_rgba_premultiplied(24, 24, 24, 24);
-pub const BORDER_STRONG: Color32 = Color32::from_rgba_premultiplied(44, 44, 44, 44);
+#[derive(Clone, Copy, Debug)]
+pub struct ThemePalette {
+    pub bg_app: Color32,
+    pub bg_sidebar: Color32,
+    pub bg_sidebar_hover: Color32,
+    pub bg_elevated: Color32,
+    pub bg_sidebar_active: Color32,
+    pub bg_terminal: Color32,
+    pub bg_code_block: Color32,
+    pub bg_inset: Color32,
+    pub bg_modal: Color32,
+    pub modal_backdrop: Color32,
 
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(232, 234, 237); // #e8eaed
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(154, 160, 168); // #9aa0a8
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(107, 112, 120); // #6b7078
+    pub border: Color32,
+    pub border_strong: Color32,
 
-pub const ACCENT: Color32 = Color32::from_rgb(59, 130, 246); // #3b82f6
-pub const ACCENT_ACTIVE: Color32 = Color32::from_rgb(43, 95, 176); // #2b5fb0
-pub const ACCENT_BG: Color32 = Color32::from_rgb(31, 56, 98);
-pub const ACCENT_BORDER: Color32 = Color32::from_rgb(58, 108, 192);
+    pub text_primary: Color32,
+    pub text_secondary: Color32,
+    pub text_muted: Color32,
 
-pub const GREEN: Color32 = Color32::from_rgb(34, 197, 94); // #22c55e
-pub const GREEN_BG: Color32 = Color32::from_rgb(20, 52, 34);
-pub const GREEN_RAIL: Color32 = Color32::from_rgb(24, 72, 42);
+    pub accent: Color32,
+    pub accent_active: Color32,
+    pub accent_bg: Color32,
+    pub accent_border: Color32,
 
-pub const ORANGE: Color32 = Color32::from_rgb(245, 158, 11); // #f59e0b
-pub const ORANGE_BG: Color32 = Color32::from_rgb(56, 38, 16);
+    pub green: Color32,
+    pub green_bg: Color32,
+    pub green_rail: Color32,
 
-pub const PURPLE: Color32 = Color32::from_rgb(192, 132, 252); // #c084fc
-pub const PURPLE_BORDER: Color32 = Color32::from_rgb(108, 76, 146);
+    pub orange: Color32,
+    pub orange_bg: Color32,
 
-pub const RED: Color32 = Color32::from_rgb(239, 68, 68); // #ef4444
-pub const RED_BG: Color32 = Color32::from_rgb(58, 24, 26);
-pub const BLUE: Color32 = Color32::from_rgb(125, 211, 252); // #7dd3fc
-pub const BLUE_BG: Color32 = Color32::from_rgb(24, 44, 72);
+    pub purple: Color32,
+    pub purple_border: Color32,
+
+    pub red: Color32,
+    pub red_bg: Color32,
+
+    pub blue: Color32,
+    pub blue_bg: Color32,
+}
+
+impl ThemePalette {
+    // Existing dark theme design tokens
+    pub const DARK: Self = Self {
+        bg_app: Color32::from_rgb(20, 21, 24),            // #141518
+        bg_sidebar: Color32::from_rgb(27, 28, 32),        // #1b1c20
+        bg_sidebar_hover: Color32::from_rgb(36, 38, 43),  // #24262b
+        bg_elevated: Color32::from_rgb(34, 36, 42),
+        bg_sidebar_active: Color32::from_rgb(43, 95, 176), // #2b5fb0
+        bg_terminal: Color32::from_rgb(12, 13, 15),       // #0c0d0f
+        bg_code_block: Color32::from_rgb(10, 11, 13),     // #0a0b0d
+        bg_inset: Color32::from_rgb(32, 34, 39),          // #202227
+        bg_modal: Color32::from_rgb(34, 35, 40),          // #222328
+        modal_backdrop: Color32::from_black_alpha(150),
+
+        border: Color32::from_rgba_premultiplied(24, 24, 24, 24),
+        border_strong: Color32::from_rgba_premultiplied(44, 44, 44, 44),
+
+        text_primary: Color32::from_rgb(232, 234, 237),   // #e8eaed
+        text_secondary: Color32::from_rgb(154, 160, 168), // #9aa0a8
+        text_muted: Color32::from_rgb(107, 112, 120),     // #6b7078
+
+        accent: Color32::from_rgb(59, 130, 246),          // #3b82f6
+        accent_active: Color32::from_rgb(43, 95, 176),    // #2b5fb0
+        accent_bg: Color32::from_rgb(31, 56, 98),
+        accent_border: Color32::from_rgb(58, 108, 192),
+
+        green: Color32::from_rgb(34, 197, 94),            // #22c55e
+        green_bg: Color32::from_rgb(20, 52, 34),
+        green_rail: Color32::from_rgb(24, 72, 42),
+
+        orange: Color32::from_rgb(245, 158, 11),          // #f59e0b
+        orange_bg: Color32::from_rgb(56, 38, 16),
+
+        purple: Color32::from_rgb(192, 132, 252),         // #c084fc
+        purple_border: Color32::from_rgb(108, 76, 146),
+
+        red: Color32::from_rgb(239, 68, 68),              // #ef4444
+        red_bg: Color32::from_rgb(58, 24, 26),
+
+        blue: Color32::from_rgb(125, 211, 252),           // #7dd3fc
+        blue_bg: Color32::from_rgb(24, 44, 72),
+    };
+
+    // Apple macOS HIG soft light palette (warm-neutral tonal layers, comfortable contrast)
+    pub const LIGHT: Self = Self {
+        bg_app: Color32::from_rgb(232, 232, 237),            // #e8e8ed (macOS window backdrop)
+        bg_sidebar: Color32::from_rgb(239, 239, 243),        // #efeff3 (frosted sidebar surface)
+        bg_sidebar_hover: Color32::from_rgb(228, 228, 234),  // #e4e4ea (systemGray5 hover)
+        bg_elevated: Color32::from_rgb(247, 247, 250),       // #f7f7fa (soft elevated card)
+        bg_sidebar_active: Color32::from_rgb(220, 232, 248), // #dce8f8 (soft System Blue selection)
+        bg_terminal: Color32::from_rgb(246, 246, 248),       // #f6f6f8 (calm off-white canvas)
+        bg_code_block: Color32::from_rgb(236, 236, 241),     // #ececf1 (recessed code surface)
+        bg_inset: Color32::from_rgb(229, 229, 235),          // #e5e5eb (recessed controls)
+        bg_modal: Color32::from_rgb(247, 247, 250),          // #f7f7fa (sheet surface)
+        modal_backdrop: Color32::from_black_alpha(64),
+
+        border: Color32::from_rgb(216, 216, 224),            // #d8d8e0 (hairline separator)
+        border_strong: Color32::from_rgb(197, 197, 207),     // #c5c5cf (subtle control outline)
+
+        text_primary: Color32::from_rgb(24, 25, 28),         // #18191c (crisp dark ink)
+        text_secondary: Color32::from_rgb(69, 71, 79),       // #45474f (clear secondary ink)
+        text_muted: Color32::from_rgb(104, 107, 117),        // #686b75 (legible muted ink)
+
+        accent: Color32::from_rgb(0, 122, 255),              // #007aff (Apple System Blue)
+        accent_active: Color32::from_rgb(0, 98, 204),        // #0062cc
+        accent_bg: Color32::from_rgb(225, 237, 252),         // #e1edfc
+        accent_border: Color32::from_rgb(169, 204, 245),     // #a9ccf5
+
+        green: Color32::from_rgb(36, 138, 61),               // #248a3d (accessible System Green)
+        green_bg: Color32::from_rgb(228, 242, 232),          // #e4f2e8
+        green_rail: Color32::from_rgb(184, 222, 195),        // #b8dec3
+
+        orange: Color32::from_rgb(184, 98, 0),               // #b86200 (accessible System Orange)
+        orange_bg: Color32::from_rgb(247, 235, 216),         // #f7ebd8
+
+        purple: Color32::from_rgb(137, 68, 171),             // #8944ab (accessible System Purple)
+        purple_border: Color32::from_rgb(210, 183, 224),     // #d2b7e0
+
+        red: Color32::from_rgb(201, 52, 44),                 // #c9342c (muted System Red)
+        red_bg: Color32::from_rgb(247, 228, 227),            // #f7e4e3
+
+        blue: Color32::from_rgb(0, 102, 204),                // #0066cc (Apple Link Blue)
+        blue_bg: Color32::from_rgb(225, 237, 252),           // #e1edfc
+    };
+
+    pub const fn for_mode(mode: ThemeMode) -> &'static Self {
+        match mode {
+            ThemeMode::Dark => &Self::DARK,
+            ThemeMode::Light => &Self::LIGHT,
+        }
+    }
+}
+
+static CURRENT_THEME_MODE: AtomicU8 = AtomicU8::new(0);
+
+pub fn current_mode() -> ThemeMode {
+    match CURRENT_THEME_MODE.load(Ordering::Relaxed) {
+        1 => ThemeMode::Light,
+        _ => ThemeMode::Dark,
+    }
+}
+
+pub fn set_mode(mode: ThemeMode) {
+    let encoded = match mode {
+        ThemeMode::Dark => 0,
+        ThemeMode::Light => 1,
+    };
+    CURRENT_THEME_MODE.store(encoded, Ordering::Relaxed);
+}
+
+pub fn palette() -> &'static ThemePalette {
+    ThemePalette::for_mode(current_mode())
+}
+
+pub fn bg_app() -> Color32 { palette().bg_app }
+pub fn bg_canvas() -> Color32 { palette().bg_app }
+pub fn bg_sidebar() -> Color32 { palette().bg_sidebar }
+pub fn bg_surface() -> Color32 { palette().bg_sidebar }
+pub fn bg_sidebar_hover() -> Color32 { palette().bg_sidebar_hover }
+pub fn bg_hover() -> Color32 { palette().bg_sidebar_hover }
+pub fn bg_elevated() -> Color32 { palette().bg_elevated }
+pub fn bg_sidebar_active() -> Color32 { palette().bg_sidebar_active }
+pub fn bg_terminal() -> Color32 { palette().bg_terminal }
+pub fn bg_code_block() -> Color32 { palette().bg_code_block }
+pub fn bg_inset() -> Color32 { palette().bg_inset }
+pub fn bg_modal() -> Color32 { palette().bg_modal }
+pub fn modal_backdrop() -> Color32 { palette().modal_backdrop }
+
+pub fn border() -> Color32 { palette().border }
+pub fn border_strong() -> Color32 { palette().border_strong }
+
+pub fn text_primary() -> Color32 { palette().text_primary }
+pub fn text_secondary() -> Color32 { palette().text_secondary }
+pub fn text_muted() -> Color32 { palette().text_muted }
+
+pub fn accent() -> Color32 { palette().accent }
+pub fn accent_active() -> Color32 { palette().accent_active }
+pub fn accent_bg() -> Color32 { palette().accent_bg }
+pub fn accent_border() -> Color32 { palette().accent_border }
+
+pub fn green() -> Color32 { palette().green }
+pub fn green_bg() -> Color32 { palette().green_bg }
+pub fn green_rail() -> Color32 { palette().green_rail }
+
+pub fn orange() -> Color32 { palette().orange }
+pub fn orange_bg() -> Color32 { palette().orange_bg }
+
+pub fn purple() -> Color32 { palette().purple }
+pub fn purple_border() -> Color32 { palette().purple_border }
+
+pub fn red() -> Color32 { palette().red }
+pub fn red_bg() -> Color32 { palette().red_bg }
+
+pub fn blue() -> Color32 { palette().blue }
+pub fn blue_bg() -> Color32 { palette().blue_bg }
 
 pub const TRAFFIC_RED: Color32 = Color32::from_rgb(255, 95, 87);
 pub const TRAFFIC_YELLOW: Color32 = Color32::from_rgb(254, 188, 46);
@@ -62,44 +222,114 @@ pub const SPLITTER_WIDTH: f32 = 6.0;
 pub const SIDEBAR_WIDTH: f32 = 312.0;
 pub const SIDEBAR_MIN_WIDTH: f32 = 270.0;
 
-pub fn apply_theme(context: &Context) {
-    context.set_theme(egui::Theme::Dark);
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BG_APP;
-    visuals.window_fill = BG_MODAL;
-    visuals.window_stroke = Stroke::new(1.0, BORDER_STRONG);
+pub fn apply_theme(context: &Context, mode: ThemeMode) {
+    set_mode(mode);
+    let p = ThemePalette::for_mode(mode);
+    let egui_theme = match mode {
+        ThemeMode::Dark => egui::Theme::Dark,
+        ThemeMode::Light => egui::Theme::Light,
+    };
+    context.set_theme(egui_theme);
+
+    let mut visuals = match mode {
+        ThemeMode::Dark => egui::Visuals::dark(),
+        ThemeMode::Light => egui::Visuals::light(),
+    };
+    visuals.panel_fill = p.bg_app;
+    visuals.window_fill = p.bg_modal;
+    visuals.window_stroke = Stroke::new(1.0, p.border_strong);
     visuals.window_corner_radius = CornerRadius::same(RADIUS_LG);
-    visuals.extreme_bg_color = BG_TERMINAL;
-    visuals.faint_bg_color = BG_INSET;
-    visuals.code_bg_color = BG_CODE_BLOCK;
-    visuals.selection.bg_fill = ACCENT_ACTIVE;
-    visuals.selection.stroke = Stroke::new(1.0, ACCENT);
-    visuals.widgets.noninteractive.bg_fill = BG_INSET;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
-    visuals.widgets.noninteractive.fg_stroke.color = TEXT_SECONDARY;
-    visuals.widgets.inactive.bg_fill = BG_INSET;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER_STRONG);
-    visuals.widgets.inactive.fg_stroke.color = TEXT_PRIMARY;
+    visuals.extreme_bg_color = p.bg_terminal;
+    visuals.faint_bg_color = p.bg_inset;
+    visuals.code_bg_color = p.bg_code_block;
+    visuals.selection.bg_fill = p.accent_bg;
+    visuals.selection.stroke = Stroke::new(1.0, p.accent);
+    visuals.widgets.noninteractive.bg_fill = p.bg_inset;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
+    visuals.widgets.noninteractive.fg_stroke.color = p.text_secondary;
+    visuals.widgets.inactive.bg_fill = p.bg_inset;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(
+        1.0,
+        match mode {
+            ThemeMode::Dark => p.border_strong,
+            ThemeMode::Light => p.border,
+        },
+    );
+    visuals.widgets.inactive.fg_stroke.color = p.text_primary;
     visuals.widgets.inactive.corner_radius = CornerRadius::same(RADIUS_SM);
-    visuals.widgets.hovered.bg_fill = BG_SIDEBAR_HOVER;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, BORDER_STRONG);
-    visuals.widgets.hovered.fg_stroke.color = TEXT_PRIMARY;
+    if mode == ThemeMode::Light {
+        visuals.window_shadow = egui::epaint::Shadow {
+            offset: [0, 8],
+            blur: 24,
+            spread: 0,
+            color: Color32::from_black_alpha(26),
+        };
+        visuals.popup_shadow = egui::epaint::Shadow {
+            offset: [0, 4],
+            blur: 14,
+            spread: 0,
+            color: Color32::from_black_alpha(20),
+        };
+    }
+    visuals.widgets.hovered.bg_fill = p.bg_sidebar_hover;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.border_strong);
+    visuals.widgets.hovered.fg_stroke.color = p.text_primary;
     visuals.widgets.hovered.corner_radius = CornerRadius::same(RADIUS_SM);
-    visuals.widgets.active.bg_fill = ACCENT;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+    visuals.widgets.active.bg_fill = p.accent;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, p.accent);
     visuals.widgets.active.fg_stroke.color = Color32::WHITE;
     visuals.widgets.active.corner_radius = CornerRadius::same(RADIUS_SM);
-    context.set_visuals(visuals);
+    context.set_visuals_of(egui_theme, visuals);
 
-    let mut style = (*context.style_of(egui::Theme::Dark)).clone();
+    let mut style = (*context.style_of(egui_theme)).clone();
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
     style.spacing.scroll.bar_width = 6.0;
-    context.set_style_of(egui::Theme::Dark, style);
+    context.set_style_of(egui_theme, style);
 }
 
 pub fn install_system_cjk_font(context: &Context) -> Result<(), String> {
     let mut definitions = egui::FontDefinitions::default();
+
+    // Android Studio New UI default UI font (Inter), falling back to macOS system SF Pro
+    let ui_font_candidates = [
+        "/Applications/Android Studio.app/Contents/jbr/Contents/Home/lib/fonts/Inter-Regular.otf",
+        "/Library/Fonts/Inter-Regular.ttf",
+        "/Library/Fonts/Inter-Regular.otf",
+        "/System/Library/Fonts/SFNS.ttf",
+    ];
+    for path_str in ui_font_candidates {
+        if let Ok(font) = std::fs::read(Path::new(path_str)) {
+            let name = "android-studio-ui".to_string();
+            definitions
+                .font_data
+                .insert(name.clone(), Arc::new(egui::FontData::from_owned(font)));
+            if let Some(list) = definitions.families.get_mut(&egui::FontFamily::Proportional) {
+                list.insert(0, name);
+            }
+            break;
+        }
+    }
+
+    // Android Studio default editor/terminal font (JetBrains Mono), falling back to SF Mono
+    let mono_font_candidates = [
+        "/Applications/Android Studio.app/Contents/jbr/Contents/Home/lib/fonts/JetBrainsMono-Regular.ttf",
+        "/Library/Fonts/JetBrainsMono-Regular.ttf",
+        "/System/Library/Fonts/SFNSMono.ttf",
+    ];
+    for path_str in mono_font_candidates {
+        if let Ok(mono_font) = std::fs::read(Path::new(path_str)) {
+            let mono_name = "android-studio-mono".to_string();
+            definitions.font_data.insert(
+                mono_name.clone(),
+                Arc::new(egui::FontData::from_owned(mono_font)),
+            );
+            if let Some(list) = definitions.families.get_mut(&egui::FontFamily::Monospace) {
+                list.insert(0, mono_name);
+            }
+            break;
+        }
+    }
 
     let cjk_candidates = [
         "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
@@ -124,18 +354,6 @@ pub fn install_system_cjk_font(context: &Context) -> Result<(), String> {
         }
     }
 
-    let mono_path = Path::new("/System/Library/Fonts/SFNSMono.ttf");
-    if let Ok(mono_font) = std::fs::read(mono_path) {
-        let mono_name = "system-sf-mono".to_string();
-        definitions.font_data.insert(
-            mono_name.clone(),
-            Arc::new(egui::FontData::from_owned(mono_font)),
-        );
-        if let Some(list) = definitions.families.get_mut(&egui::FontFamily::Monospace) {
-            list.insert(0, mono_name);
-        }
-    }
-
     context.set_fonts(definitions);
     if !loaded_cjk {
         return Err("未能加载系统中文字体，中文可能显示异常".to_string());
@@ -154,7 +372,7 @@ pub fn truncate_text_to_width(
         return "…".to_string();
     }
     if painter
-        .layout_no_wrap(single_line.clone(), font.clone(), TEXT_PRIMARY)
+        .layout_no_wrap(single_line.clone(), font.clone(), text_primary())
         .size()
         .x
         <= max_width
@@ -165,7 +383,7 @@ pub fn truncate_text_to_width(
     for ch in single_line.chars() {
         let candidate = format!("{truncated}{ch}…");
         if painter
-            .layout_no_wrap(candidate, font.clone(), TEXT_PRIMARY)
+            .layout_no_wrap(candidate, font.clone(), text_primary())
             .size()
             .x
             > max_width
@@ -200,10 +418,11 @@ pub fn vertical_splitter(
     // Draw subtle 1px border line at center, highlight with accent on hover/drag
     let center_x = rect.center().x;
     if active || hovered {
+        let acc = accent();
         let highlight = Color32::from_rgba_unmultiplied(
-            ACCENT.r(),
-            ACCENT.g(),
-            ACCENT.b(),
+            acc.r(),
+            acc.g(),
+            acc.b(),
             if active { 140 } else { 90 },
         );
         ui.painter().rect_filled(rect, 0, highlight);
@@ -211,7 +430,7 @@ pub fn vertical_splitter(
         ui.painter().vline(
             center_x,
             rect.y_range(),
-            Stroke::new(1.0, BORDER),
+            Stroke::new(1.0, border()),
         );
     }
 
@@ -288,26 +507,29 @@ pub enum Icon {
     Stop,
     Clear,
     SidebarToggle,
+    Sun,
+    Moon,
+    Locate,
 }
 
 pub fn icon_button(ui: &mut Ui, icon: Icon, tooltip: &str, size: f32) -> bool {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::click());
     let bg = if response.hovered() {
-        BG_SIDEBAR_HOVER
+        bg_sidebar_hover()
     } else {
-        BG_INSET
+        bg_inset()
     };
     let fg = if response.hovered() {
-        TEXT_PRIMARY
+        text_primary()
     } else {
-        TEXT_SECONDARY
+        text_secondary()
     };
     ui.painter()
         .rect_filled(rect, CornerRadius::same(RADIUS_SM), bg);
     ui.painter().rect_stroke(
         rect,
         CornerRadius::same(RADIUS_SM),
-        Stroke::new(1.0, BORDER_STRONG),
+        Stroke::new(1.0, border_strong()),
         StrokeKind::Inside,
     );
     paint_icon(
@@ -326,9 +548,9 @@ pub fn toolbar_icon_button(ui: &mut Ui, icon: Icon, tooltip: &str) -> bool {
 pub fn toolbar_icon_button_accent(ui: &mut Ui, icon: Icon, tooltip: &str, active: bool) -> bool {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), Sense::click());
     let bg = if active {
-        ACCENT_BG
+        accent_bg()
     } else if response.hovered() {
-        BG_SIDEBAR_HOVER
+        bg_sidebar_hover()
     } else {
         Color32::TRANSPARENT
     };
@@ -340,7 +562,7 @@ pub fn toolbar_icon_button_accent(ui: &mut Ui, icon: Icon, tooltip: &str, active
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(RADIUS_SM),
-            Stroke::new(1.0, ACCENT_BORDER),
+            Stroke::new(1.0, accent_border()),
             StrokeKind::Inside,
         );
     }
@@ -349,11 +571,11 @@ pub fn toolbar_icon_button_accent(ui: &mut Ui, icon: Icon, tooltip: &str, active
         Rect::from_center_size(rect.center(), egui::vec2(13.0, 13.0)),
         icon,
         if active {
-            BLUE
+            blue()
         } else if response.hovered() {
-            TEXT_PRIMARY
+            text_primary()
         } else {
-            TEXT_SECONDARY
+            text_secondary()
         },
     );
     response.on_hover_text(tooltip).clicked()
@@ -531,6 +753,49 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
                 [egui::pos2(div_x, box_rect.min.y + 0.5), egui::pos2(div_x, box_rect.max.y - 0.5)],
                 stroke,
             );
+        }
+        Icon::Sun => {
+            painter.circle_stroke(c, 2.7, stroke);
+            let rays = [
+                (0.0_f32, -1.0_f32),
+                (0.0, 1.0),
+                (-1.0, 0.0),
+                (1.0, 0.0),
+                (-0.707, -0.707),
+                (0.707, -0.707),
+                (-0.707, 0.707),
+                (0.707, 0.707),
+            ];
+            for (dx, dy) in rays {
+                painter.line_segment(
+                    [c + egui::vec2(dx * 4.2, dy * 4.2), c + egui::vec2(dx * 5.6, dy * 5.6)],
+                    stroke,
+                );
+            }
+        }
+        Icon::Moon => {
+            // Crescent moon using polyline arc
+            let pts = [
+                c + egui::vec2(1.0, -4.8),
+                c + egui::vec2(-2.2, -3.8),
+                c + egui::vec2(-4.4, -1.2),
+                c + egui::vec2(-4.4, 2.0),
+                c + egui::vec2(-2.0, 4.4),
+                c + egui::vec2(1.4, 4.6),
+                c + egui::vec2(4.2, 2.8),
+                c + egui::vec2(1.4, 2.4),
+                c + egui::vec2(-0.4, 0.4),
+                c + egui::vec2(-0.2, -2.4),
+                c + egui::vec2(1.0, -4.8),
+            ];
+            painter.add(egui::Shape::line(pts.to_vec(), stroke));
+        }
+        Icon::Locate => {
+            painter.circle_stroke(c, 5.2, stroke);
+            painter.line_segment([c + egui::vec2(0.0, -5.2), c + egui::vec2(0.0, -2.0)], stroke);
+            painter.line_segment([c + egui::vec2(0.0, 5.2), c + egui::vec2(0.0, 2.0)], stroke);
+            painter.line_segment([c + egui::vec2(-5.2, 0.0), c + egui::vec2(-2.0, 0.0)], stroke);
+            painter.line_segment([c + egui::vec2(5.2, 0.0), c + egui::vec2(2.0, 0.0)], stroke);
         }
     }
 }

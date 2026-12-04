@@ -75,12 +75,83 @@ pub struct ChangedFileTreeNode {
     pub children: Vec<ChangedFileTreeNode>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiffLineKind {
+    Context,
+    Added,
+    Removed,
+    Modified,
+    HunkHeader,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SideBySideRow {
+    pub left_num: Option<usize>,
+    pub left_text: String,
+    pub right_num: Option<usize>,
+    pub right_text: String,
+    pub kind: DiffLineKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum GitViewTab {
+    #[default]
+    Log,
+    Changes,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LocalChanges {
+    pub tracked: Vec<ChangedFile>,
+    pub tracked_tree: Vec<ChangedFileTreeNode>,
+    pub unversioned: Vec<ChangedFile>,
+    pub unversioned_tree: Vec<ChangedFileTreeNode>,
+}
+
+impl LocalChanges {
+    pub fn total_count(&self) -> usize {
+        self.tracked.len() + self.unversioned.len()
+    }
+
+    pub fn all_paths(&self) -> Vec<String> {
+        self.tracked
+            .iter()
+            .chain(self.unversioned.iter())
+            .map(|f| f.path.clone())
+            .collect()
+    }
+
+    pub fn find_file(&self, path: &str) -> Option<&ChangedFile> {
+        self.tracked
+            .iter()
+            .chain(self.unversioned.iter())
+            .find(|f| f.path == path)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FileDiffModalState {
+    pub file_path: String,
+    pub commit_hash: String,
+    pub parent_hash: Option<String>,
+    pub status: String,
+    pub is_working_tree: bool,
+    pub full_context: bool,
+    pub rows: Vec<SideBySideRow>,
+    pub added_count: usize,
+    pub removed_count: usize,
+    pub is_binary: bool,
+    pub error: Option<String>,
+}
+
 #[derive(Default)]
 pub struct ProjectGitCache {
+    pub view_tab: GitViewTab,
     pub repository: Option<Repository>,
     pub ref_tree: Vec<RefTreeNode>,
     pub collapsed_ref_nodes: HashSet<String>,
     pub collapsed_file_dirs: HashSet<String>,
+    pub collapsed_local_dirs: HashSet<String>,
     pub selected_ref: Option<String>,
     pub query: String,
     all_commits: Vec<GitCommit>,
@@ -89,6 +160,11 @@ pub struct ProjectGitCache {
     pub detail: Option<CommitDetail>,
     pub selected_file: Option<String>,
     pub diff: String,
+    pub local_changes: LocalChanges,
+    pub selected_local_file: Option<String>,
+    pub local_diff_preview: Option<FileDiffModalState>,
+    pub diff_modal: Option<FileDiffModalState>,
+    pub diff_split_ratio: f32,
     pub error: Option<String>,
     pub loaded: bool,
 }
@@ -107,6 +183,7 @@ impl ProjectGitCache {
                 self.ref_tree = build_ref_tree(&repo);
                 self.repository = Some(repo);
                 self.error = None;
+                self.refresh_local_changes();
                 self.refresh_commits();
             }
             Err(err) => {
@@ -118,9 +195,69 @@ impl ProjectGitCache {
                 self.detail = None;
                 self.selected_file = None;
                 self.diff.clear();
+                self.local_changes = LocalChanges::default();
+                self.selected_local_file = None;
+                self.local_diff_preview = None;
+                self.diff_modal = None;
                 self.error = Some(err);
             }
         }
+    }
+
+    pub fn refresh_local_changes(&mut self) {
+        let Some(root) = self.repository.as_ref().map(|r| r.root.clone()) else {
+            self.local_changes = LocalChanges::default();
+            self.selected_local_file = None;
+            self.local_diff_preview = None;
+            return;
+        };
+        self.local_changes = local_changes(&root);
+        let keep = self
+            .selected_local_file
+            .as_deref()
+            .is_some_and(|p| self.local_changes.find_file(p).is_some());
+        if keep {
+            if let Some(path) = self.selected_local_file.clone() {
+                let full_ctx = self
+                    .local_diff_preview
+                    .as_ref()
+                    .is_none_or(|d| d.full_context);
+                self.select_local_file(&path, full_ctx);
+            }
+        } else {
+            let first = self.local_changes.all_paths().into_iter().next();
+            self.selected_local_file = first.clone();
+            if let Some(path) = first {
+                self.select_local_file(&path, true);
+            } else {
+                self.local_diff_preview = None;
+            }
+        }
+    }
+
+    pub fn select_local_file(&mut self, file_path: &str, full_context: bool) {
+        let Some(root) = self.repository.as_ref().map(|r| r.root.clone()) else {
+            return;
+        };
+        self.selected_local_file = Some(file_path.to_string());
+        let status = self
+            .local_changes
+            .find_file(file_path)
+            .map(|f| f.status.clone())
+            .unwrap_or_else(|| "M".to_string());
+        let is_unversioned = status == "U";
+        self.local_diff_preview = Some(working_tree_file_diff(
+            &root,
+            file_path,
+            &status,
+            is_unversioned,
+            full_context,
+        ));
+    }
+
+    pub fn open_local_diff_modal(&mut self, file_path: &str, full_context: bool) {
+        self.select_local_file(file_path, full_context);
+        self.diff_modal = self.local_diff_preview.clone();
     }
 
     pub fn refresh_commits(&mut self) {
@@ -186,6 +323,7 @@ impl ProjectGitCache {
             return;
         };
         self.selected_commit = Some(hash.to_string());
+        self.diff_modal = None;
         match commit_detail(&root, hash) {
             Ok(detail) => {
                 let first_file = detail.files.first().map(|f| f.path.clone());
@@ -222,6 +360,68 @@ impl ProjectGitCache {
             Err(err) => {
                 self.diff.clear();
                 self.error = Some(err);
+            }
+        }
+    }
+
+    pub fn open_diff_modal(&mut self, file_path: &str, full_context: bool) {
+        let (Some(root), Some(hash)) = (
+            self.repository.as_ref().map(|r| r.root.clone()),
+            self.selected_commit.clone(),
+        ) else {
+            return;
+        };
+        self.selected_file = Some(file_path.to_string());
+        let parent_hash = self
+            .detail
+            .as_ref()
+            .and_then(|d| d.commit.parents.first().cloned());
+        let status = self
+            .detail
+            .as_ref()
+            .and_then(|d| d.files.iter().find(|f| f.path == file_path))
+            .map(|f| f.status.clone())
+            .unwrap_or_else(|| "M".to_string());
+
+        let context_lines = if full_context { 999_999 } else { 5 };
+        match file_diff_with_context(&root, &hash, file_path, context_lines) {
+            Ok(raw_diff) => {
+                let is_binary = raw_diff.lines().any(|line| {
+                    line.starts_with("Binary files ") || line.starts_with("GIT binary patch")
+                });
+                let (rows, added_count, removed_count) = if is_binary {
+                    (Vec::new(), 0, 0)
+                } else {
+                    parse_unified_diff_side_by_side(&raw_diff)
+                };
+                self.diff_modal = Some(FileDiffModalState {
+                    file_path: file_path.to_string(),
+                    commit_hash: hash,
+                    parent_hash,
+                    status,
+                    is_working_tree: false,
+                    full_context,
+                    rows,
+                    added_count,
+                    removed_count,
+                    is_binary,
+                    error: None,
+                });
+            }
+            Err(err) => {
+                self.diff_modal = Some(FileDiffModalState {
+                    file_path: file_path.to_string(),
+                    commit_hash: hash,
+                    parent_hash,
+                    status,
+                    is_working_tree: false,
+                    full_context,
+                    rows: Vec::new(),
+                    added_count: 0,
+                    removed_count: 0,
+                    is_binary: false,
+                    error: Some(err),
+                });
             }
         }
     }
@@ -284,6 +484,228 @@ pub fn working_tree_status(path: &Path) -> HashMap<String, String> {
         map.insert(rel, badge.to_string());
     }
     map
+}
+
+pub fn local_changes(path: &Path) -> LocalChanges {
+    let Ok(output) = git_output(
+        path,
+        ["-c", "core.quotepath=false", "status", "--porcelain", "-uall"],
+    ) else {
+        return LocalChanges::default();
+    };
+    let mut tracked = Vec::new();
+    let mut unversioned = Vec::new();
+
+    for line in output.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let code = &line[..2];
+        let raw_path = line[3..].trim();
+        let (old_path, rel) = if let Some((old_name, new_name)) = raw_path.split_once(" -> ") {
+            (
+                Some(old_name.trim_matches('"').to_string()),
+                new_name.trim_matches('"').to_string(),
+            )
+        } else {
+            (None, raw_path.trim_matches('"').to_string())
+        };
+
+        if code == "??" {
+            unversioned.push(ChangedFile {
+                path: rel,
+                old_path: None,
+                status: "U".to_string(),
+            });
+            continue;
+        }
+
+        let status = if code.contains('D') {
+            "D"
+        } else if code.contains('A') {
+            "A"
+        } else if code.contains('R') {
+            "R"
+        } else if code.contains('M') || code.contains('U') || code.contains('T') {
+            "M"
+        } else {
+            continue;
+        };
+
+        tracked.push(ChangedFile {
+            path: rel,
+            old_path,
+            status: status.to_string(),
+        });
+    }
+
+    tracked.sort_by(|a, b| a.path.cmp(&b.path));
+    unversioned.sort_by(|a, b| a.path.cmp(&b.path));
+    let tracked_tree = build_changed_file_tree(&tracked);
+    let unversioned_tree = build_changed_file_tree(&unversioned);
+
+    LocalChanges {
+        tracked,
+        tracked_tree,
+        unversioned,
+        unversioned_tree,
+    }
+}
+
+pub fn working_tree_file_diff(
+    root: &Path,
+    file_path: &str,
+    status: &str,
+    is_unversioned: bool,
+    full_context: bool,
+) -> FileDiffModalState {
+    if is_unversioned {
+        let full_path = root.join(file_path);
+        match std::fs::read(&full_path) {
+            Ok(bytes) => {
+                const MAX_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
+                if bytes.len() > MAX_PREVIEW_BYTES {
+                    return FileDiffModalState {
+                        file_path: file_path.to_string(),
+                        commit_hash: "Working Tree".to_string(),
+                        parent_hash: None,
+                        status: status.to_string(),
+                        is_working_tree: true,
+                        full_context,
+                        rows: Vec::new(),
+                        added_count: 0,
+                        removed_count: 0,
+                        is_binary: false,
+                        error: Some("文件超过 2MB，暂不支持预览".to_string()),
+                    };
+                }
+                let check_len = bytes.len().min(8192);
+                if bytes[..check_len].contains(&0) {
+                    return FileDiffModalState {
+                        file_path: file_path.to_string(),
+                        commit_hash: "Working Tree".to_string(),
+                        parent_hash: None,
+                        status: status.to_string(),
+                        is_working_tree: true,
+                        full_context,
+                        rows: Vec::new(),
+                        added_count: 0,
+                        removed_count: 0,
+                        is_binary: true,
+                        error: None,
+                    };
+                }
+                let text = String::from_utf8_lossy(&bytes);
+                let mut rows = Vec::new();
+                for (idx, line) in text.lines().enumerate() {
+                    rows.push(SideBySideRow {
+                        left_num: None,
+                        left_text: String::new(),
+                        right_num: Some(idx + 1),
+                        right_text: line.strip_suffix('\r').unwrap_or(line).to_string(),
+                        kind: DiffLineKind::Added,
+                    });
+                }
+                let added_count = rows.len();
+                return FileDiffModalState {
+                    file_path: file_path.to_string(),
+                    commit_hash: "Working Tree".to_string(),
+                    parent_hash: None,
+                    status: status.to_string(),
+                    is_working_tree: true,
+                    full_context,
+                    rows,
+                    added_count,
+                    removed_count: 0,
+                    is_binary: false,
+                    error: None,
+                };
+            }
+            Err(err) => {
+                return FileDiffModalState {
+                    file_path: file_path.to_string(),
+                    commit_hash: "Working Tree".to_string(),
+                    parent_hash: None,
+                    status: status.to_string(),
+                    is_working_tree: true,
+                    full_context,
+                    rows: Vec::new(),
+                    added_count: 0,
+                    removed_count: 0,
+                    is_binary: false,
+                    error: Some(format!("读取未跟踪文件失败：{err}")),
+                };
+            }
+        }
+    }
+
+    let context_lines = if full_context { 999_999 } else { 5 };
+    let diff_res = git_output_owned(
+        root,
+        &[
+            "diff".to_string(),
+            "--no-color".to_string(),
+            "--no-ext-diff".to_string(),
+            format!("-U{context_lines}"),
+            "HEAD".to_string(),
+            "--".to_string(),
+            file_path.to_string(),
+        ],
+    )
+    .or_else(|_| {
+        // Fallback for repositories without an initial commit yet
+        git_output_owned(
+            root,
+            &[
+                "diff".to_string(),
+                "--no-color".to_string(),
+                "--no-ext-diff".to_string(),
+                "--cached".to_string(),
+                format!("-U{context_lines}"),
+                "--".to_string(),
+                file_path.to_string(),
+            ],
+        )
+    });
+
+    match diff_res {
+        Ok(raw_diff) => {
+            let is_binary = raw_diff.lines().any(|line| {
+                line.starts_with("Binary files ") || line.starts_with("GIT binary patch")
+            });
+            let (rows, added_count, removed_count) = if is_binary {
+                (Vec::new(), 0, 0)
+            } else {
+                parse_unified_diff_side_by_side(&raw_diff)
+            };
+            FileDiffModalState {
+                file_path: file_path.to_string(),
+                commit_hash: "Working Tree".to_string(),
+                parent_hash: Some("HEAD".to_string()),
+                status: status.to_string(),
+                is_working_tree: true,
+                full_context,
+                rows,
+                added_count,
+                removed_count,
+                is_binary,
+                error: None,
+            }
+        }
+        Err(err) => FileDiffModalState {
+            file_path: file_path.to_string(),
+            commit_hash: "Working Tree".to_string(),
+            parent_hash: Some("HEAD".to_string()),
+            status: status.to_string(),
+            is_working_tree: true,
+            full_context,
+            rows: Vec::new(),
+            added_count: 0,
+            removed_count: 0,
+            is_binary: false,
+            error: Some(err),
+        },
+    }
 }
 
 pub fn valid_ref(reference: &str) -> bool {
@@ -392,6 +814,15 @@ pub fn commit_detail(path: &Path, hash: &str) -> Result<CommitDetail, String> {
 }
 
 pub fn file_diff(path: &Path, hash: &str, file_path: &str) -> Result<String, String> {
+    file_diff_with_context(path, hash, file_path, 3)
+}
+
+pub fn file_diff_with_context(
+    path: &Path,
+    hash: &str,
+    file_path: &str,
+    context_lines: usize,
+) -> Result<String, String> {
     if !valid_hash(hash) {
         return Err("提交哈希无效".to_string());
     }
@@ -406,11 +837,177 @@ pub fn file_diff(path: &Path, hash: &str, file_path: &str) -> Result<String, Str
             "--no-color".to_string(),
             "--no-ext-diff".to_string(),
             "--find-renames".to_string(),
+            format!("-U{context_lines}"),
             hash.to_string(),
             "--".to_string(),
             file_path.to_string(),
         ],
     )
+}
+
+/// Parses a unified diff output into aligned side-by-side rows with line numbers.
+pub fn parse_unified_diff_side_by_side(diff: &str) -> (Vec<SideBySideRow>, usize, usize) {
+    let mut rows = Vec::new();
+    let mut added_count = 0usize;
+    let mut removed_count = 0usize;
+
+    let mut left_num = 0usize;
+    let mut right_num = 0usize;
+    let mut in_hunk = false;
+    let mut removed_buf: Vec<(usize, String)> = Vec::new();
+    let mut added_buf: Vec<(usize, String)> = Vec::new();
+
+    let flush_buffers = |rows: &mut Vec<SideBySideRow>,
+                         removed_buf: &mut Vec<(usize, String)>,
+                         added_buf: &mut Vec<(usize, String)>| {
+        let paired = removed_buf.len().min(added_buf.len());
+        for i in 0..paired {
+            rows.push(SideBySideRow {
+                left_num: Some(removed_buf[i].0),
+                left_text: std::mem::take(&mut removed_buf[i].1),
+                right_num: Some(added_buf[i].0),
+                right_text: std::mem::take(&mut added_buf[i].1),
+                kind: DiffLineKind::Modified,
+            });
+        }
+        for (ln, text) in removed_buf.drain(..).skip(paired) {
+            rows.push(SideBySideRow {
+                left_num: Some(ln),
+                left_text: text,
+                right_num: None,
+                right_text: String::new(),
+                kind: DiffLineKind::Removed,
+            });
+        }
+        for (rn, text) in added_buf.drain(..).skip(paired) {
+            rows.push(SideBySideRow {
+                left_num: None,
+                left_text: String::new(),
+                right_num: Some(rn),
+                right_text: text,
+                kind: DiffLineKind::Added,
+            });
+        }
+    };
+
+    for raw_line in diff.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.starts_with("@@ ") {
+            flush_buffers(&mut rows, &mut removed_buf, &mut added_buf);
+            if let Some((l_start, r_start)) = parse_hunk_header(line) {
+                left_num = l_start;
+                right_num = r_start;
+                in_hunk = true;
+                rows.push(SideBySideRow {
+                    left_num: None,
+                    left_text: line.to_string(),
+                    right_num: None,
+                    right_text: line.to_string(),
+                    kind: DiffLineKind::HunkHeader,
+                });
+            }
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        if line.starts_with("diff --git ") {
+            flush_buffers(&mut rows, &mut removed_buf, &mut added_buf);
+            in_hunk = false;
+            continue;
+        }
+        if line.starts_with("\\ No newline at end of file") {
+            continue;
+        }
+
+        if let Some(rest) = line.strip_prefix('-') {
+            removed_buf.push((left_num, rest.to_string()));
+            left_num += 1;
+            removed_count += 1;
+        } else if let Some(rest) = line.strip_prefix('+') {
+            added_buf.push((right_num, rest.to_string()));
+            right_num += 1;
+            added_count += 1;
+        } else {
+            flush_buffers(&mut rows, &mut removed_buf, &mut added_buf);
+            let rest = line.strip_prefix(' ').unwrap_or(line);
+            rows.push(SideBySideRow {
+                left_num: Some(left_num),
+                left_text: rest.to_string(),
+                right_num: Some(right_num),
+                right_text: rest.to_string(),
+                kind: DiffLineKind::Context,
+            });
+            left_num += 1;
+            right_num += 1;
+        }
+    }
+    flush_buffers(&mut rows, &mut removed_buf, &mut added_buf);
+
+    (rows, added_count, removed_count)
+}
+
+fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
+    // Format: @@ -old_start[,old_count] +new_start[,new_count] @@ ...
+    let rest = line.strip_prefix("@@ ")?;
+    let end = rest.find(" @@")?;
+    let range_part = &rest[..end];
+    let mut parts = range_part.split_whitespace();
+    let old_part = parts.next()?.strip_prefix('-')?;
+    let new_part = parts.next()?.strip_prefix('+')?;
+    let left_start = old_part
+        .split(',')
+        .next()?
+        .parse::<usize>()
+        .ok()?
+        .max(1);
+    let right_start = new_part
+        .split(',')
+        .next()?
+        .parse::<usize>()
+        .ok()?
+        .max(1);
+    Some((left_start, right_start))
+}
+
+/// Computes the changed UTF-8 byte ranges `(left_start..left_end, right_start..right_end)`
+/// between two modified lines for inline character-level diff highlighting.
+pub fn inline_diff_spans(left: &str, right: &str) -> ((usize, usize), (usize, usize)) {
+    let left_chars: Vec<(usize, char)> = left.char_indices().collect();
+    let right_chars: Vec<(usize, char)> = right.char_indices().collect();
+
+    let mut prefix = 0usize;
+    while prefix < left_chars.len()
+        && prefix < right_chars.len()
+        && left_chars[prefix].1 == right_chars[prefix].1
+    {
+        prefix += 1;
+    }
+
+    let mut suffix = 0usize;
+    while suffix + prefix < left_chars.len()
+        && suffix + prefix < right_chars.len()
+        && left_chars[left_chars.len() - 1 - suffix].1
+            == right_chars[right_chars.len() - 1 - suffix].1
+    {
+        suffix += 1;
+    }
+
+    let left_start = left_chars.get(prefix).map_or(left.len(), |(i, _)| *i);
+    let left_end = if suffix == 0 {
+        left.len()
+    } else {
+        left_chars[left_chars.len() - suffix].0
+    };
+
+    let right_start = right_chars.get(prefix).map_or(right.len(), |(i, _)| *i);
+    let right_end = if suffix == 0 {
+        right.len()
+    } else {
+        right_chars[right_chars.len() - suffix].0
+    };
+
+    ((left_start, left_end), (right_start, right_end))
 }
 
 pub fn build_ref_tree(repo: &Repository) -> Vec<RefTreeNode> {
@@ -910,6 +1507,30 @@ mod tests {
         let status = super::working_tree_status(&repository.root);
         assert_eq!(status.get("中文笔记.md").map(String::as_str), Some("U"));
 
+        // Local changes separates tracked modifications and unversioned files, and builds working-tree diffs
+        fs::write(path.join("note.txt"), "after\nmodified line\n")
+            .expect("tracked file should be modified");
+        let changes = super::local_changes(&repository.root);
+        assert_eq!(changes.tracked.len(), 1);
+        assert_eq!(changes.tracked[0].path, "note.txt");
+        assert_eq!(changes.tracked[0].status, "M");
+        assert_eq!(changes.unversioned.len(), 1);
+        assert_eq!(changes.unversioned[0].path, "中文笔记.md");
+        assert_eq!(changes.unversioned[0].status, "U");
+
+        let wt_tracked =
+            super::working_tree_file_diff(&repository.root, "note.txt", "M", false, true);
+        assert!(wt_tracked.is_working_tree);
+        assert_eq!(wt_tracked.added_count, 1);
+        assert!(wt_tracked.rows.iter().any(|r| r.right_text == "modified line"));
+
+        let wt_unv =
+            super::working_tree_file_diff(&repository.root, "中文笔记.md", "U", true, true);
+        assert!(wt_unv.is_working_tree);
+        assert_eq!(wt_unv.added_count, 1);
+        assert_eq!(wt_unv.rows[0].kind, super::DiffLineKind::Added);
+        assert_eq!(wt_unv.rows[0].right_text, "hello");
+
         // In-memory search filtering preserves detail when selected commit remains matched
         let mut cache = super::ProjectGitCache::load_for_dir(&repository.root);
         assert_eq!(cache.commits.len(), 2);
@@ -923,5 +1544,43 @@ mod tests {
         cache.apply_search_filter();
         assert!(cache.commits.is_empty());
         assert!(cache.detail.is_none());
+    }
+
+    #[test]
+    fn parses_side_by_side_diff_and_inline_highlights() {
+        let diff = "\
+diff --git a/SpeechContracts.kt b/SpeechContracts.kt
+index 1111111..2222222 100644
+--- a/SpeechContracts.kt
++++ b/SpeechContracts.kt
+@@ -10,4 +10,5 @@ interface SpeechContracts {
+     val keep: String
+-    val timeoutMs = 1000
++    val timeoutMs = 1500
++    val extraFlag = true
+     val end: Int
+";
+        let (rows, added, removed) = super::parse_unified_diff_side_by_side(diff);
+        assert_eq!(added, 2);
+        assert_eq!(removed, 1);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0].kind, super::DiffLineKind::HunkHeader);
+        assert_eq!(rows[1].kind, super::DiffLineKind::Context);
+        assert_eq!(rows[1].left_num, Some(10));
+        assert_eq!(rows[1].right_num, Some(10));
+        assert_eq!(rows[2].kind, super::DiffLineKind::Modified);
+        assert_eq!(rows[2].left_num, Some(11));
+        assert_eq!(rows[2].right_num, Some(11));
+        assert_eq!(rows[3].kind, super::DiffLineKind::Added);
+        assert_eq!(rows[3].left_num, None);
+        assert_eq!(rows[3].right_num, Some(12));
+        assert_eq!(rows[4].kind, super::DiffLineKind::Context);
+        assert_eq!(rows[4].left_num, Some(12));
+        assert_eq!(rows[4].right_num, Some(13));
+
+        let ((ls, le), (rs, re)) =
+            super::inline_diff_spans("    val 阈值 = 1000", "    val 阈值 = 1500");
+        assert_eq!(&"    val 阈值 = 1000"[ls..le], "0");
+        assert_eq!(&"    val 阈值 = 1500"[rs..re], "5");
     }
 }

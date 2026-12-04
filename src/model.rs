@@ -13,6 +13,22 @@ pub enum ActiveView {
     Files,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+}
+
+impl ThemeMode {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Dark => Self::Light,
+            Self::Light => Self::Dark,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionMode {
     pub autopilot: bool,
@@ -171,6 +187,8 @@ pub struct WorkspaceState {
     pub active_view: ActiveView,
     #[serde(default)]
     pub layout: PanelLayout,
+    #[serde(default)]
+    pub theme: ThemeMode,
 }
 
 impl WorkspaceState {
@@ -185,6 +203,7 @@ impl WorkspaceState {
             active_project: 0,
             active_view: ActiveView::Terminal,
             layout: PanelLayout::default(),
+            theme: ThemeMode::default(),
         }
     }
 
@@ -391,6 +410,7 @@ mod tests {
         let mut state = WorkspaceState::default_with_dir(PathBuf::from("/tmp/demo"));
         state.layout.git_refs_width = 250.0;
         state.layout.sidebar_collapsed = true;
+        state.theme = super::ThemeMode::Light;
         assert!(state.projects[0].sessions[0].mode == SessionMode::default());
         store.save(&state).expect("save should succeed");
 
@@ -399,6 +419,7 @@ mod tests {
         assert_eq!(loaded.projects[0].name, "demo");
         assert_eq!(loaded.layout.git_refs_width, 250.0);
         assert!(loaded.layout.sidebar_collapsed);
+        assert_eq!(loaded.theme, super::ThemeMode::Light);
 
         let _ = std::fs::remove_file(file);
     }

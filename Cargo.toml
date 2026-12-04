@@ -10,6 +10,8 @@ eframe = { version = "0.37", default-features = false, features = ["clipboard", 
 egui = "0.37"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 pulldown-cmark = "0.13"
+mermaid-rs-renderer = { version = "0.3.1", default-features = false }
+resvg = "0.47"
 portable-pty = "0.9"
 vt100 = "0.18"
 rfd = { version = "0.15", default-features = false }

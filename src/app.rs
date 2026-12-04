@@ -35,7 +35,6 @@ pub struct AgentConsoleApp {
 impl AgentConsoleApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let _ = theme::install_system_cjk_font(&cc.egui_ctx);
-        theme::apply_theme(&cc.egui_ctx);
 
         let store = WorkspaceStore::default_store();
         let fallback_dir = std::env::current_dir()
@@ -45,6 +44,7 @@ impl AgentConsoleApp {
             .unwrap_or_else(|| PathBuf::from("."));
         let mut state = store.load(fallback_dir);
         state.layout.clamp();
+        theme::apply_theme(&cc.egui_ctx, state.theme);
 
         let mut app = Self {
             store,
@@ -484,6 +484,19 @@ impl AgentConsoleApp {
         self.save_workspace();
     }
 
+    fn toggle_theme(&mut self, ctx: &egui::Context) {
+        self.state.theme = self.state.theme.toggle();
+        theme::apply_theme(ctx, self.state.theme);
+        for project in &mut self.state.projects {
+            for session in &mut project.sessions {
+                if let Some(term) = session.terminal.as_mut() {
+                    term.notify_theme_changed(self.state.theme);
+                }
+            }
+        }
+        self.save_workspace();
+    }
+
     /// Single-row unified top toolbar: view tabs on the left + active view controls/icons on the right.
     fn render_unified_toolbar(&mut self, ui: &mut Ui) {
         let active_proj_idx = self.state.active_project;
@@ -508,12 +521,13 @@ impl AgentConsoleApp {
         }
 
         let mut toggle_sidebar_clicked = false;
+        let mut toggle_theme_clicked = false;
         let mut switch_to = None;
         let mut term_action = None;
         let mut files_action = None;
 
         Frame::new()
-            .fill(theme::BG_SURFACE)
+            .fill(theme::bg_surface())
             .inner_margin(Margin::symmetric(12, 7))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -537,12 +551,22 @@ impl AgentConsoleApp {
                     ) {
                         toggle_sidebar_clicked = true;
                     }
+                    ui.add_space(2.0);
+                    let (theme_icon, theme_tooltip) = match self.state.theme {
+                        crate::model::ThemeMode::Dark => {
+                            (Icon::Sun, "切换为浅色主题 (Android Studio Light)")
+                        }
+                        crate::model::ThemeMode::Light => (Icon::Moon, "切换为深色主题"),
+                    };
+                    if theme::toolbar_icon_button(ui, theme_icon, theme_tooltip) {
+                        toggle_theme_clicked = true;
+                    }
                     ui.add_space(4.0);
                     let (sep_rect, _) =
                         ui.allocate_exact_size(vec2(1.0, 16.0), Sense::hover());
                     ui.painter().line_segment(
                         [sep_rect.center_top(), sep_rect.center_bottom()],
-                        Stroke::new(1.0, theme::BORDER_STRONG),
+                        Stroke::new(1.0, theme::border_strong()),
                     );
                     ui.add_space(6.0);
 
@@ -578,7 +602,7 @@ impl AgentConsoleApp {
                                 ui.allocate_exact_size(vec2(1.0, 16.0), Sense::hover());
                             ui.painter().line_segment(
                                 [sep_rect.center_top(), sep_rect.center_bottom()],
-                                Stroke::new(1.0, theme::BORDER_STRONG),
+                                Stroke::new(1.0, theme::border_strong()),
                             );
                             ui.add_space(8.0);
                             if let Some(dir) = &active_dir
@@ -593,7 +617,7 @@ impl AgentConsoleApp {
                                 ui.allocate_exact_size(vec2(1.0, 16.0), Sense::hover());
                             ui.painter().line_segment(
                                 [sep_rect.center_top(), sep_rect.center_bottom()],
-                                Stroke::new(1.0, theme::BORDER_STRONG),
+                                Stroke::new(1.0, theme::border_strong()),
                             );
                             ui.add_space(8.0);
                             if let Some(dir) = &active_dir
@@ -613,11 +637,15 @@ impl AgentConsoleApp {
                 egui::pos2(rect.left(), rect.top()),
                 egui::pos2(rect.right(), rect.top()),
             ],
-            Stroke::new(1.0, theme::BORDER),
+            Stroke::new(1.0, theme::border()),
         );
 
         if toggle_sidebar_clicked {
             self.toggle_sidebar();
+        }
+        if toggle_theme_clicked {
+            let ctx = ui.ctx().clone();
+            self.toggle_theme(&ctx);
         }
         if let Some(view) = switch_to {
             self.switch_view(view);
@@ -637,9 +665,9 @@ impl AgentConsoleApp {
         let modal_open = !matches!(self.modal, ModalState::None);
 
         Frame::new()
-            .fill(theme::BG_SURFACE)
+            .fill(theme::bg_surface())
             .corner_radius(CornerRadius::same(theme::RADIUS_XL))
-            .stroke(Stroke::new(1.0, theme::BORDER))
+            .stroke(Stroke::new(1.0, theme::border()))
             .inner_margin(Margin::ZERO)
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
@@ -815,7 +843,7 @@ impl eframe::App for AgentConsoleApp {
         CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(theme::BG_CANVAS)
+                    .fill(theme::bg_canvas())
                     .inner_margin(Margin {
                         left: pad,
                         right: pad,
@@ -895,16 +923,16 @@ fn top_tab_button(ui: &mut Ui, icon: Icon, label: &str, active: bool) -> egui::R
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
 
     let fill = if active {
-        theme::ACCENT
+        theme::accent()
     } else if response.hovered() {
-        theme::BG_HOVER
+        theme::bg_hover()
     } else {
-        theme::BG_INSET
+        theme::bg_inset()
     };
     let fg = if active {
         Color32::WHITE
     } else {
-        theme::TEXT_SECONDARY
+        theme::text_secondary()
     };
 
     ui.painter()
@@ -913,7 +941,7 @@ fn top_tab_button(ui: &mut Ui, icon: Icon, label: &str, active: bool) -> egui::R
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(theme::RADIUS_SM),
-            Stroke::new(1.0, theme::BORDER),
+            Stroke::new(1.0, theme::border()),
             egui::StrokeKind::Inside,
         );
     }
@@ -939,7 +967,7 @@ fn empty_project_placeholder(ui: &mut Ui) {
         ui.label(
             RichText::new("请先在左侧选择或创建一个项目")
                 .size(14.0)
-                .color(theme::TEXT_MUTED),
+                .color(theme::text_muted()),
         );
     });
 }

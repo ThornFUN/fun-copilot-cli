@@ -17,6 +17,7 @@ pub struct TerminalSession {
     reader: Receiver<Vec<u8>>,
     parser: vt100::Parser,
     query_tail: Vec<u8>,
+    color_scheme_reporting: bool,
     size: (u16, u16),
     started_at: Instant,
     last_submit_at: Option<Instant>,
@@ -46,7 +47,11 @@ impl TerminalSession {
         }
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
-        command.env("COLORFGBG", "15;0");
+        let colorfgbg = match crate::theme::current_mode() {
+            crate::model::ThemeMode::Dark => "15;0",
+            crate::model::ThemeMode::Light => "0;15",
+        };
+        command.env("COLORFGBG", colorfgbg);
         if std::env::var_os("LANG").is_none() {
             command.env("LANG", "zh_CN.UTF-8");
         }
@@ -93,6 +98,7 @@ impl TerminalSession {
                 2_000,
             ),
             query_tail: Vec::new(),
+            color_scheme_reporting: false,
             size: (size.cols, size.rows),
             started_at: Instant::now(),
             last_submit_at: None,
@@ -114,6 +120,18 @@ impl TerminalSession {
         self.send(&bytes)
     }
 
+    pub fn notify_theme_changed(&mut self, mode: crate::model::ThemeMode) {
+        if !self.color_scheme_reporting {
+            return;
+        }
+        let seq: &[u8] = match mode {
+            crate::model::ThemeMode::Dark => b"\x1b[?997;1n",
+            crate::model::ThemeMode::Light => b"\x1b[?997;2n",
+        };
+        let _ = self.writer.write_all(seq);
+        let _ = self.writer.flush();
+    }
+
     pub fn poll(&mut self) -> Result<bool, String> {
         const MAX_POLL_BYTES_PER_FRAME: usize = 256 * 1024;
         let mut bytes_received = 0usize;
@@ -124,8 +142,13 @@ impl TerminalSession {
             bytes_received += bytes.len();
             self.parser.process(&bytes);
             let cursor_pos = self.parser.screen().cursor_position();
-            let replies =
-                extract_terminal_query_responses(&bytes, &mut self.query_tail, cursor_pos);
+            let replies = extract_terminal_query_responses(
+                &bytes,
+                &mut self.query_tail,
+                cursor_pos,
+                &mut self.color_scheme_reporting,
+                crate::theme::current_mode(),
+            );
             if !replies.is_empty() {
                 for reply in replies {
                     let _ = self.writer.write_all(&reply);
@@ -577,6 +600,8 @@ fn extract_terminal_query_responses(
     chunk: &[u8],
     tail: &mut Vec<u8>,
     cursor_pos: (u16, u16),
+    color_scheme_reporting: &mut bool,
+    mode: crate::model::ThemeMode,
 ) -> Vec<Vec<u8>> {
     const OSC_10_BEL: &[u8] = b"\x1b]10;?\x07";
     const OSC_10_ST: &[u8] = b"\x1b]10;?\x1b\\";
@@ -585,8 +610,12 @@ fn extract_terminal_query_responses(
     const DA1_SHORT: &[u8] = b"\x1b[c";
     const DA1_ZERO: &[u8] = b"\x1b[0c";
     const DSR_CURSOR: &[u8] = b"\x1b[6n";
+    const DSR_COLOR_SCHEME: &[u8] = b"\x1b[?996n";
+    const DECSET_2031: &[u8] = b"\x1b[?2031h";
+    const DECRST_2031: &[u8] = b"\x1b[?2031l";
+    const DECRQM_2031: &[u8] = b"\x1b[?2031$p";
 
-    const QUERIES: [&[u8]; 7] = [
+    const QUERIES: [&[u8]; 11] = [
         OSC_10_ST,
         OSC_10_BEL,
         OSC_11_ST,
@@ -594,7 +623,13 @@ fn extract_terminal_query_responses(
         DA1_ZERO,
         DA1_SHORT,
         DSR_CURSOR,
+        DSR_COLOR_SCHEME,
+        DECSET_2031,
+        DECRST_2031,
+        DECRQM_2031,
     ];
+
+    let palette = crate::theme::ThemePalette::for_mode(mode);
 
     let mut buf = Vec::with_capacity(tail.len() + chunk.len());
     buf.extend_from_slice(tail);
@@ -610,16 +645,64 @@ fn extract_terminal_query_responses(
         }
         let rest = &buf[i..];
         if rest.starts_with(OSC_10_ST) {
-            replies.push(b"\x1b]10;rgb:e8e8/eaea/eded\x1b\\".to_vec());
+            let fg = palette.text_primary;
+            replies.push(
+                format!(
+                    "\x1b]10;rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\",
+                    fg.r(),
+                    fg.r(),
+                    fg.g(),
+                    fg.g(),
+                    fg.b(),
+                    fg.b()
+                )
+                .into_bytes(),
+            );
             i += OSC_10_ST.len();
         } else if rest.starts_with(OSC_10_BEL) {
-            replies.push(b"\x1b]10;rgb:e8e8/eaea/eded\x1b\\".to_vec());
+            let fg = palette.text_primary;
+            replies.push(
+                format!(
+                    "\x1b]10;rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\",
+                    fg.r(),
+                    fg.r(),
+                    fg.g(),
+                    fg.g(),
+                    fg.b(),
+                    fg.b()
+                )
+                .into_bytes(),
+            );
             i += OSC_10_BEL.len();
         } else if rest.starts_with(OSC_11_ST) {
-            replies.push(b"\x1b]11;rgb:0c0c/0d0d/0f0f\x1b\\".to_vec());
+            let bg = palette.bg_terminal;
+            replies.push(
+                format!(
+                    "\x1b]11;rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\",
+                    bg.r(),
+                    bg.r(),
+                    bg.g(),
+                    bg.g(),
+                    bg.b(),
+                    bg.b()
+                )
+                .into_bytes(),
+            );
             i += OSC_11_ST.len();
         } else if rest.starts_with(OSC_11_BEL) {
-            replies.push(b"\x1b]11;rgb:0c0c/0d0d/0f0f\x1b\\".to_vec());
+            let bg = palette.bg_terminal;
+            replies.push(
+                format!(
+                    "\x1b]11;rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\",
+                    bg.r(),
+                    bg.r(),
+                    bg.g(),
+                    bg.g(),
+                    bg.b(),
+                    bg.b()
+                )
+                .into_bytes(),
+            );
             i += OSC_11_BEL.len();
         } else if rest.starts_with(DA1_ZERO) {
             replies.push(b"\x1b[?62;22c".to_vec());
@@ -632,6 +715,27 @@ fn extract_terminal_query_responses(
             let col = u32::from(cursor_pos.1) + 1;
             replies.push(format!("\x1b[{row};{col}R").into_bytes());
             i += DSR_CURSOR.len();
+        } else if rest.starts_with(DSR_COLOR_SCHEME) {
+            let reply = match mode {
+                crate::model::ThemeMode::Dark => b"\x1b[?997;1n".to_vec(),
+                crate::model::ThemeMode::Light => b"\x1b[?997;2n".to_vec(),
+            };
+            replies.push(reply);
+            i += DSR_COLOR_SCHEME.len();
+        } else if rest.starts_with(DECSET_2031) {
+            *color_scheme_reporting = true;
+            i += DECSET_2031.len();
+        } else if rest.starts_with(DECRST_2031) {
+            *color_scheme_reporting = false;
+            i += DECRST_2031.len();
+        } else if rest.starts_with(DECRQM_2031) {
+            let reply = if *color_scheme_reporting {
+                b"\x1b[?2031;1$y".to_vec()
+            } else {
+                b"\x1b[?2031;2$y".to_vec()
+            };
+            replies.push(reply);
+            i += DECRQM_2031.len();
         } else if QUERIES
             .iter()
             .any(|pattern| rest.len() < pattern.len() && pattern.starts_with(rest))
@@ -656,7 +760,7 @@ fn terminal_color(color: vt100::Color, default: Color32) -> Color32 {
 
 fn indexed_color(index: u8) -> Color32 {
     if index < 16 {
-        const COLORS: [Color32; 16] = [
+        const DARK_COLORS: [Color32; 16] = [
             Color32::from_rgb(0, 0, 0),
             Color32::from_rgb(205, 49, 49),
             Color32::from_rgb(13, 188, 121),
@@ -674,7 +778,30 @@ fn indexed_color(index: u8) -> Color32 {
             Color32::from_rgb(41, 184, 219),
             Color32::from_rgb(255, 255, 255),
         ];
-        return COLORS[index as usize];
+        // Apple macOS soft-light terminal ANSI palette tuned for #f6f6f8 canvas
+        const LIGHT_COLORS: [Color32; 16] = [
+            Color32::from_rgb(24, 25, 28),
+            Color32::from_rgb(196, 44, 38),
+            Color32::from_rgb(28, 128, 52),
+            Color32::from_rgb(148, 92, 0),
+            Color32::from_rgb(0, 96, 196),
+            Color32::from_rgb(128, 58, 162),
+            Color32::from_rgb(10, 114, 130),
+            Color32::from_rgb(104, 107, 117),
+            Color32::from_rgb(85, 88, 97),
+            Color32::from_rgb(212, 58, 50),
+            Color32::from_rgb(38, 148, 64),
+            Color32::from_rgb(174, 106, 0),
+            Color32::from_rgb(0, 114, 240),
+            Color32::from_rgb(154, 78, 190),
+            Color32::from_rgb(16, 138, 158),
+            Color32::from_rgb(52, 54, 61),
+        ];
+        let palette = match crate::theme::current_mode() {
+            crate::model::ThemeMode::Dark => &DARK_COLORS,
+            crate::model::ThemeMode::Light => &LIGHT_COLORS,
+        };
+        return palette[index as usize];
     }
     let value = index.saturating_sub(16);
     if value < 216 {
@@ -772,23 +899,42 @@ mod tests {
     #[test]
     fn responds_to_osc_color_da1_and_dsr_queries_across_chunks() {
         let mut tail = Vec::new();
+        let mut reporting = false;
         let replies = extract_terminal_query_responses(
-            b"\x1b]10;?\x07\x1b]11;?\x1b\\\x1b[c\x1b[6",
+            b"\x1b]10;?\x07\x1b]11;?\x1b\\\x1b[c\x1b[?2031$p\x1b[?2031h\x1b[?996n\x1b[6",
             &mut tail,
             (4, 9),
+            &mut reporting,
+            crate::model::ThemeMode::Dark,
         );
+        assert!(reporting);
         assert_eq!(
             replies,
             vec![
                 b"\x1b]10;rgb:e8e8/eaea/eded\x1b\\".to_vec(),
                 b"\x1b]11;rgb:0c0c/0d0d/0f0f\x1b\\".to_vec(),
                 b"\x1b[?62;22c".to_vec(),
+                b"\x1b[?2031;2$y".to_vec(),
+                b"\x1b[?997;1n".to_vec(),
             ]
         );
         assert_eq!(tail, b"\x1b[6");
 
-        let replies2 = extract_terminal_query_responses(b"n", &mut tail, (4, 9));
-        assert_eq!(replies2, vec![b"\x1b[5;10R".to_vec()]);
+        let replies2 = extract_terminal_query_responses(
+            b"n\x1b[?2031$p\x1b[?996n",
+            &mut tail,
+            (4, 9),
+            &mut reporting,
+            crate::model::ThemeMode::Light,
+        );
+        assert_eq!(
+            replies2,
+            vec![
+                b"\x1b[5;10R".to_vec(),
+                b"\x1b[?2031;1$y".to_vec(),
+                b"\x1b[?997;2n".to_vec(),
+            ]
+        );
         assert!(tail.is_empty());
     }
 
