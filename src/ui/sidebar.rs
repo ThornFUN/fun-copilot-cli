@@ -1,6 +1,6 @@
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, ScrollArea,
-    Sense, Stroke, TextEdit, Ui, Vec2, vec2,
+    Sense, Stroke, TextEdit, Ui, vec2,
 };
 
 use crate::model::{ActiveView, Project, Session, SessionStatus};
@@ -26,14 +26,28 @@ pub enum SidebarAction {
         project_idx: usize,
         session_idx: usize,
     },
-    SwitchView(ActiveView),
+    ReorderProject {
+        from: usize,
+        insert_at: usize,
+    },
+    ReorderSession {
+        project_idx: usize,
+        from: usize,
+        insert_at: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragItem {
+    Project { from: usize },
+    Session { project_idx: usize, from: usize },
 }
 
 pub fn render_sidebar(
     ui: &mut Ui,
     projects: &[Project],
     active_project: usize,
-    active_view: ActiveView,
+    _active_view: ActiveView,
     search_query: &mut String,
 ) -> Vec<SidebarAction> {
     let mut actions = Vec::new();
@@ -105,9 +119,13 @@ pub fn render_sidebar(
                 // Divider
                 paint_divider(ui);
 
-                // Project + Session list
-                let dock_height = 54.0;
-                let list_height = (ui.available_height() - dock_height).max(80.0);
+                // Project + Session list fills full height (no bottom dock)
+                let drag_id = ui.scope_id().with("sidebar-drag-item");
+                let mut active_drag = ui.ctx().data(|d| d.get_temp::<DragItem>(drag_id));
+                let mut project_rects: Vec<(usize, egui::Rect)> = Vec::new();
+                let mut session_rects: Vec<(usize, usize, egui::Rect)> = Vec::new();
+
+                let list_height = ui.available_height().max(80.0);
                 ScrollArea::vertical()
                     .id_salt("sidebar-project-tree")
                     .max_height(list_height)
@@ -145,15 +163,18 @@ pub fn render_sidebar(
                                     any_visible = true;
 
                                     let is_active_project = project_idx == active_project;
-                                    render_project_group(
+                                    let group_rect = render_project_group(
                                         ui,
                                         project_idx,
                                         project,
                                         &matching_sessions,
                                         is_active_project,
                                         !query.is_empty(),
+                                        &mut active_drag,
+                                        &mut session_rects,
                                         &mut actions,
                                     );
+                                    project_rects.push((project_idx, group_rect));
                                     ui.add_space(6.0);
                                 }
 
@@ -171,43 +192,125 @@ pub fn render_sidebar(
                                         );
                                     });
                                 }
+
+                                // Drag-and-drop drop indicator, ghost pill, and release commit
+                                if let Some(drag) = active_drag {
+                                    let escape =
+                                        ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+                                    let primary_down =
+                                        ui.ctx().input(|i| i.pointer.primary_down());
+
+                                    if escape {
+                                        active_drag = None;
+                                    } else if let Some(pointer) =
+                                        ui.ctx().pointer_interact_pos()
+                                    {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                                        match drag {
+                                            DragItem::Project { from } => {
+                                                let drop_target = compute_drop_target(
+                                                    &project_rects,
+                                                    pointer.y,
+                                                );
+                                                if let Some((insert_at, line_y, x_range)) =
+                                                    drop_target
+                                                {
+                                                    if insert_at != from && insert_at != from + 1 {
+                                                        paint_drop_indicator(
+                                                            ui.painter(),
+                                                            x_range,
+                                                            line_y,
+                                                        );
+                                                    }
+                                                    if !primary_down {
+                                                        if insert_at != from
+                                                            && insert_at != from + 1
+                                                        {
+                                                            actions.push(
+                                                                SidebarAction::ReorderProject {
+                                                                    from,
+                                                                    insert_at,
+                                                                },
+                                                            );
+                                                        }
+                                                        active_drag = None;
+                                                    }
+                                                } else if !primary_down {
+                                                    active_drag = None;
+                                                }
+
+                                                if let Some(proj) = projects.get(from) {
+                                                    paint_drag_ghost(
+                                                        ui.ctx(),
+                                                        drag_id.with("ghost"),
+                                                        pointer,
+                                                        &proj.name,
+                                                    );
+                                                }
+                                            }
+                                            DragItem::Session { project_idx, from } => {
+                                                let scoped: Vec<(usize, egui::Rect)> =
+                                                    session_rects
+                                                        .iter()
+                                                        .filter(|(p, _, _)| *p == project_idx)
+                                                        .map(|(_, s, r)| (*s, *r))
+                                                        .collect();
+                                                let drop_target =
+                                                    compute_drop_target(&scoped, pointer.y);
+                                                if let Some((insert_at, line_y, x_range)) =
+                                                    drop_target
+                                                {
+                                                    if insert_at != from && insert_at != from + 1 {
+                                                        paint_drop_indicator(
+                                                            ui.painter(),
+                                                            x_range,
+                                                            line_y,
+                                                        );
+                                                    }
+                                                    if !primary_down {
+                                                        if insert_at != from
+                                                            && insert_at != from + 1
+                                                        {
+                                                            actions.push(
+                                                                SidebarAction::ReorderSession {
+                                                                    project_idx,
+                                                                    from,
+                                                                    insert_at,
+                                                                },
+                                                            );
+                                                        }
+                                                        active_drag = None;
+                                                    }
+                                                } else if !primary_down {
+                                                    active_drag = None;
+                                                }
+
+                                                if let Some(sess) = projects
+                                                    .get(project_idx)
+                                                    .and_then(|p| p.sessions.get(from))
+                                                {
+                                                    paint_drag_ghost(
+                                                        ui.ctx(),
+                                                        drag_id.with("ghost"),
+                                                        pointer,
+                                                        &sess.title,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    } else if !primary_down {
+                                        active_drag = None;
+                                    }
+                                }
                             });
                     });
 
-                // Bottom dock divider + Git / Files quick buttons
-                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                    Frame::new()
-                        .inner_margin(Margin::symmetric(10, 10))
-                        .show(ui, |ui| {
-                            let width = ui.available_width();
-                            let btn_width = ((width - 8.0) / 2.0).max(60.0);
-                            ui.horizontal(|ui| {
-                                if dock_button(
-                                    ui,
-                                    Icon::GitBranch,
-                                    "Git",
-                                    active_view == ActiveView::Git,
-                                    btn_width,
-                                )
-                                .clicked()
-                                {
-                                    actions.push(SidebarAction::SwitchView(ActiveView::Git));
-                                }
-                                ui.add_space(8.0);
-                                if dock_button(
-                                    ui,
-                                    Icon::Folder,
-                                    "Files",
-                                    active_view == ActiveView::Files,
-                                    btn_width,
-                                )
-                                .clicked()
-                                {
-                                    actions.push(SidebarAction::SwitchView(ActiveView::Files));
-                                }
-                            });
-                        });
-                    paint_divider(ui);
+                ui.ctx().data_mut(|d| {
+                    if let Some(drag) = active_drag {
+                        d.insert_temp(drag_id, drag);
+                    } else {
+                        d.remove::<DragItem>(drag_id);
+                    }
                 });
             });
         });
@@ -223,15 +326,21 @@ fn render_project_group(
     visible_sessions: &[(usize, &Session)],
     is_active_project: bool,
     force_expand: bool,
+    active_drag: &mut Option<DragItem>,
+    session_rects: &mut Vec<(usize, usize, egui::Rect)>,
     actions: &mut Vec<SidebarAction>,
-) {
+) -> egui::Rect {
     let row_width = ui.available_width();
     let row_height = 46.0;
-    let (rect, response) = ui.allocate_exact_size(vec2(row_width, row_height), Sense::click());
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(row_width, row_height), Sense::click_and_drag());
+    let is_dragging_self = matches!(active_drag, Some(DragItem::Project { from }) if *from == project_idx);
 
-    let bg = if is_active_project {
+    let bg = if is_dragging_self {
+        theme::ACCENT_BG
+    } else if is_active_project {
         theme::BG_ELEVATED
-    } else if response.hovered() {
+    } else if response.hovered() && active_drag.is_none() {
         theme::BG_HOVER
     } else {
         Color32::TRANSPARENT
@@ -315,6 +424,10 @@ fn render_project_group(
         theme::TEXT_MUTED,
     );
 
+    if response.drag_started() && !chevron_resp.hovered() {
+        *active_drag = Some(DragItem::Project { from: project_idx });
+    }
+
     if chevron_resp.clicked() {
         actions.push(SidebarAction::ToggleProjectCollapse(project_idx));
     } else if response.clicked() {
@@ -336,14 +449,27 @@ fn render_project_group(
         }
     });
 
+    let mut group_rect = rect;
     if !collapsed {
         ui.add_space(3.0);
         for &(session_idx, session) in visible_sessions {
             let is_active = is_active_project && project.active_session == session_idx;
-            render_session_row(ui, project_idx, session_idx, session, is_active, actions);
+            let row_rect = render_session_row(
+                ui,
+                project_idx,
+                session_idx,
+                session,
+                is_active,
+                active_drag,
+                actions,
+            );
+            session_rects.push((project_idx, session_idx, row_rect));
+            group_rect = group_rect.union(row_rect);
             ui.add_space(2.0);
         }
     }
+
+    group_rect
 }
 
 fn render_session_row(
@@ -352,8 +478,9 @@ fn render_session_row(
     session_idx: usize,
     session: &Session,
     is_active: bool,
+    active_drag: &mut Option<DragItem>,
     actions: &mut Vec<SidebarAction>,
-) {
+) -> egui::Rect {
     let status = session.effective_status();
     let is_processing = matches!(status, SessionStatus::Processing { .. });
     let row_height = if is_processing { 38.0 } else { 32.0 };
@@ -367,19 +494,27 @@ fn render_session_row(
     let response = ui.interact(
         rect,
         ui.scope_id().with(("session-row", project_idx, session_idx)),
-        Sense::click(),
+        Sense::click_and_drag(),
     );
 
-    let bg = if is_active {
+    let is_dragging_self = matches!(
+        active_drag,
+        Some(DragItem::Session {
+            project_idx: p,
+            from,
+        }) if *p == project_idx && *from == session_idx
+    );
+
+    let bg = if is_dragging_self || is_active {
         theme::ACCENT_BG
-    } else if response.hovered() {
+    } else if response.hovered() && active_drag.is_none() {
         theme::BG_HOVER
     } else {
         Color32::TRANSPARENT
     };
     ui.painter()
         .rect_filled(rect, CornerRadius::same(theme::RADIUS_SM), bg);
-    if is_active {
+    if is_active || is_dragging_self {
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(theme::RADIUS_SM),
@@ -460,6 +595,13 @@ fn render_session_row(
             .rect_filled(fill_rect, CornerRadius::same(2), theme::ORANGE);
     }
 
+    if response.drag_started() {
+        *active_drag = Some(DragItem::Session {
+            project_idx,
+            from: session_idx,
+        });
+    }
+
     if response.clicked() {
         actions.push(SidebarAction::SelectSession {
             project_idx,
@@ -483,6 +625,50 @@ fn render_session_row(
             ui.close();
         }
     });
+
+    rect
+}
+
+fn compute_drop_target(
+    items: &[(usize, egui::Rect)],
+    pointer_y: f32,
+) -> Option<(usize, f32, egui::Rangef)> {
+    if items.len() < 2 {
+        return None;
+    }
+    for &(idx, rect) in items {
+        if pointer_y < rect.center().y {
+            return Some((idx, rect.top() - 2.0, rect.x_range()));
+        }
+    }
+    let &(last_idx, last_rect) = items.last()?;
+    Some((last_idx + 1, last_rect.bottom() + 2.0, last_rect.x_range()))
+}
+
+fn paint_drop_indicator(painter: &egui::Painter, x_range: egui::Rangef, y: f32) {
+    let left = egui::pos2(x_range.min + 4.0, y);
+    let right = egui::pos2(x_range.max - 4.0, y);
+    painter.line_segment([left, right], Stroke::new(2.0, theme::ACCENT));
+    painter.circle_filled(left, 3.0, theme::ACCENT);
+    painter.circle_filled(right, 3.0, theme::ACCENT);
+}
+
+fn paint_drag_ghost(ctx: &egui::Context, ghost_id: egui::Id, pointer: egui::Pos2, label: &str) {
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, ghost_id));
+    let font = FontId::proportional(12.0);
+    let truncated = theme::truncate_text_to_width(&painter, label, font.clone(), 180.0);
+    let galley = painter.layout_no_wrap(truncated, font, theme::TEXT_PRIMARY);
+    let pad = vec2(10.0, 6.0);
+    let size = galley.size() + pad * 2.0;
+    let rect = egui::Rect::from_min_size(pointer + vec2(14.0, 10.0), size);
+    painter.rect_filled(rect, CornerRadius::same(6), theme::BG_ELEVATED);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0, theme::ACCENT),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(rect.min + pad, galley, theme::TEXT_PRIMARY);
 }
 
 fn icon_action_button(ui: &mut Ui, icon: Icon, tooltip: &str) -> egui::Response {
@@ -511,50 +697,6 @@ fn icon_action_button(ui: &mut Ui, icon: Icon, tooltip: &str) -> egui::Response 
         },
     );
     response.on_hover_text(tooltip)
-}
-
-fn dock_button(ui: &mut Ui, icon: Icon, label: &str, active: bool, width: f32) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
-    let bg = if active {
-        theme::ACCENT_BG
-    } else if response.hovered() {
-        theme::BG_HOVER
-    } else {
-        theme::BG_INSET
-    };
-    let border = if active {
-        theme::ACCENT_BORDER
-    } else {
-        theme::BORDER
-    };
-    let fg = if active {
-        theme::TEXT_PRIMARY
-    } else {
-        theme::TEXT_SECONDARY
-    };
-
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(theme::RADIUS_SM), bg);
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(theme::RADIUS_SM),
-        Stroke::new(1.0, border),
-        egui::StrokeKind::Inside,
-    );
-
-    let icon_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.center().x - 20.0, rect.center().y),
-        vec2(13.0, 13.0),
-    );
-    theme::paint_icon(ui.painter(), icon_rect, icon, fg);
-    ui.painter().text(
-        egui::pos2(rect.center().x + 6.0, rect.center().y),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(12.5),
-        fg,
-    );
-    response
 }
 
 fn paint_divider(ui: &mut Ui) {

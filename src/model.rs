@@ -107,6 +107,10 @@ impl Project {
     pub fn active_session_mut(&mut self) -> Option<&mut Session> {
         self.sessions.get_mut(self.active_session)
     }
+
+    pub fn reorder_session(&mut self, from: usize, insert_at: usize) -> bool {
+        reorder_vec_preserving_active(&mut self.sessions, &mut self.active_session, from, insert_at)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -176,6 +180,38 @@ impl WorkspaceState {
             layout: PanelLayout::default(),
         }
     }
+
+    pub fn reorder_project(&mut self, from: usize, insert_at: usize) -> bool {
+        reorder_vec_preserving_active(&mut self.projects, &mut self.active_project, from, insert_at)
+    }
+}
+
+fn reorder_vec_preserving_active<T>(
+    items: &mut Vec<T>,
+    active: &mut usize,
+    from: usize,
+    insert_at: usize,
+) -> bool {
+    let len = items.len();
+    if from >= len || insert_at > len || insert_at == from || insert_at == from + 1 {
+        return false;
+    }
+    let item = items.remove(from);
+    let dest = if insert_at > from {
+        insert_at - 1
+    } else {
+        insert_at
+    };
+    items.insert(dest, item);
+
+    if *active == from {
+        *active = dest;
+    } else if from < dest && *active > from && *active <= dest {
+        *active -= 1;
+    } else if dest < from && *active >= dest && *active < from {
+        *active += 1;
+    }
+    true
 }
 
 pub struct WorkspaceStore {
@@ -270,7 +306,9 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use super::{PanelLayout, SessionMode, WorkspaceState, WorkspaceStore, summarize_title};
+    use super::{
+        PanelLayout, Project, Session, SessionMode, WorkspaceState, WorkspaceStore, summarize_title,
+    };
 
     #[test]
     fn summarizes_multiline_prompt_to_first_line() {
@@ -312,5 +350,47 @@ mod tests {
         assert_eq!(loaded.layout.git_refs_width, 250.0);
 
         let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn reorders_projects_and_preserves_active_selection() {
+        let mut state = WorkspaceState::default_with_dir(PathBuf::from("/tmp/p0"));
+        state.projects.push(Project::new("p1".to_string(), PathBuf::from("/tmp/p1")));
+        state.projects.push(Project::new("p2".to_string(), PathBuf::from("/tmp/p2")));
+        state.active_project = 1; // p1
+
+        // Move p0 to end (insert_at = 3 -> dest = 2)
+        assert!(state.reorder_project(0, 3));
+        assert_eq!(state.projects[0].name, "p1");
+        assert_eq!(state.projects[1].name, "p2");
+        assert_eq!(state.projects[2].name, "p0");
+        assert_eq!(state.active_project, 0); // still p1
+
+        // Move active p1 to before p0 (insert_at = 2 -> dest = 1)
+        assert!(state.reorder_project(0, 2));
+        assert_eq!(state.projects[0].name, "p2");
+        assert_eq!(state.projects[1].name, "p1");
+        assert_eq!(state.projects[2].name, "p0");
+        assert_eq!(state.active_project, 1); // still p1
+
+        // No-op moves return false
+        assert!(!state.reorder_project(1, 1));
+        assert!(!state.reorder_project(1, 2));
+    }
+
+    #[test]
+    fn reorders_sessions_and_preserves_active_session() {
+        let mut proj = Project::new("demo".to_string(), PathBuf::from("/tmp/demo"));
+        proj.sessions.push(Session::new("T1".to_string(), SessionMode::default(), false));
+        proj.sessions.push(Session::new("T2".to_string(), SessionMode::default(), false));
+        proj.sessions.push(Session::new("T3".to_string(), SessionMode::default(), false));
+        proj.active_session = 2; // T3
+
+        // Move T3 to top (insert_at = 0)
+        assert!(proj.reorder_session(2, 0));
+        assert_eq!(proj.sessions[0].title, "T3");
+        assert_eq!(proj.sessions[1].title, "T1");
+        assert_eq!(proj.sessions[2].title, "T2");
+        assert_eq!(proj.active_session, 0); // still T3
     }
 }

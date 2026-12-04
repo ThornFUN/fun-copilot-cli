@@ -284,6 +284,9 @@ pub enum Icon {
     Send,
     Eye,
     Edit,
+    Play,
+    Stop,
+    Clear,
 }
 
 pub fn icon_button(ui: &mut Ui, icon: Icon, tooltip: &str, size: f32) -> bool {
@@ -316,16 +319,37 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, tooltip: &str, size: f32) -> bool {
 }
 
 pub fn toolbar_icon_button(ui: &mut Ui, icon: Icon, tooltip: &str) -> bool {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), Sense::click());
-    if response.hovered() {
+    toolbar_icon_button_accent(ui, icon, tooltip, false)
+}
+
+pub fn toolbar_icon_button_accent(ui: &mut Ui, icon: Icon, tooltip: &str, active: bool) -> bool {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), Sense::click());
+    let bg = if active {
+        ACCENT_BG
+    } else if response.hovered() {
+        BG_SIDEBAR_HOVER
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg != Color32::TRANSPARENT {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(RADIUS_SM), BG_SIDEBAR_HOVER);
+            .rect_filled(rect, CornerRadius::same(RADIUS_SM), bg);
+    }
+    if active {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(RADIUS_SM),
+            Stroke::new(1.0, ACCENT_BORDER),
+            StrokeKind::Inside,
+        );
     }
     paint_icon(
         ui.painter(),
-        Rect::from_center_size(rect.center(), egui::vec2(14.0, 14.0)),
+        Rect::from_center_size(rect.center(), egui::vec2(13.0, 13.0)),
         icon,
-        if response.hovered() {
+        if active {
+            BLUE
+        } else if response.hovered() {
             TEXT_PRIMARY
         } else {
             TEXT_SECONDARY
@@ -478,6 +502,25 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
         Icon::Edit => {
             painter.line_segment([c + egui::vec2(-4.5, 4.5), c + egui::vec2(3.5, -3.5)], stroke);
             painter.line_segment([c + egui::vec2(-4.5, 4.5), c + egui::vec2(-2.0, 4.5)], stroke);
+        }
+        Icon::Play => {
+            let p1 = c + egui::vec2(-3.5, -4.5);
+            let p2 = c + egui::vec2(4.5, 0.0);
+            let p3 = c + egui::vec2(-3.5, 4.5);
+            painter.line_segment([p1, p2], stroke);
+            painter.line_segment([p2, p3], stroke);
+            painter.line_segment([p3, p1], stroke);
+        }
+        Icon::Stop => {
+            let sq = Rect::from_center_size(c, egui::vec2(8.0, 8.0));
+            painter.rect_stroke(sq, CornerRadius::same(1), stroke, StrokeKind::Inside);
+        }
+        Icon::Clear => {
+            painter.line_segment([c + egui::vec2(-5.0, -3.5), c + egui::vec2(5.0, -3.5)], stroke);
+            painter.line_segment([c + egui::vec2(-5.0, 0.0), c + egui::vec2(2.0, 0.0)], stroke);
+            painter.line_segment([c + egui::vec2(-5.0, 3.5), c + egui::vec2(0.5, 3.5)], stroke);
+            painter.line_segment([c + egui::vec2(2.0, 1.5), c + egui::vec2(5.5, 5.0)], stroke);
+            painter.line_segment([c + egui::vec2(5.5, 1.5), c + egui::vec2(2.0, 5.0)], stroke);
         }
     }
 }

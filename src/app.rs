@@ -269,8 +269,23 @@ impl AgentConsoleApp {
                         }
                     }
                 }
-                SidebarAction::SwitchView(view) => {
-                    self.switch_view(view);
+                SidebarAction::ReorderProject { from, insert_at } => {
+                    if self.state.reorder_project(from, insert_at) {
+                        self.terminal_errors.clear();
+                        self.save_workspace();
+                    }
+                }
+                SidebarAction::ReorderSession {
+                    project_idx,
+                    from,
+                    insert_at,
+                } => {
+                    if let Some(project) = self.state.projects.get_mut(project_idx)
+                        && project.reorder_session(from, insert_at)
+                    {
+                        self.terminal_errors.clear();
+                        self.save_workspace();
+                    }
                 }
             }
         }
@@ -387,10 +402,103 @@ impl AgentConsoleApp {
         }
     }
 
-    fn render_top_tabs(&mut self, ui: &mut Ui) {
+    fn handle_terminal_action(
+        &mut self,
+        active_proj_idx: usize,
+        active_sess_idx: usize,
+        action: TerminalAction,
+    ) {
+        match action {
+            TerminalAction::RestartShell => {
+                if let Some(sess) = self
+                    .state
+                    .projects
+                    .get_mut(active_proj_idx)
+                    .and_then(|p| p.active_session_mut())
+                {
+                    sess.terminal = None;
+                }
+                self.ensure_terminal_spawned(active_proj_idx, active_sess_idx, None);
+            }
+            TerminalAction::LaunchCopilot => {
+                if let Some(sess) = self
+                    .state
+                    .projects
+                    .get_mut(active_proj_idx)
+                    .and_then(|p| p.active_session_mut())
+                {
+                    let mode = sess.mode;
+                    if let Some(term) = sess.terminal.as_mut() {
+                        let _ = term.launch_copilot(mode, None);
+                    }
+                }
+            }
+            TerminalAction::SendInterrupt => {
+                if let Some(term) = self
+                    .state
+                    .projects
+                    .get_mut(active_proj_idx)
+                    .and_then(|p| p.active_session_mut())
+                    .and_then(|s| s.terminal.as_mut())
+                {
+                    let _ = term.send(&[0x03]);
+                }
+            }
+            TerminalAction::SendClear => {
+                if let Some(term) = self
+                    .state
+                    .projects
+                    .get_mut(active_proj_idx)
+                    .and_then(|p| p.active_session_mut())
+                    .and_then(|s| s.terminal.as_mut())
+                {
+                    let _ = term.send(b"clear\r");
+                }
+            }
+            TerminalAction::CreateNewSession => {
+                if !self.state.projects.is_empty() {
+                    self.modal = ModalState::NewSession {
+                        project_idx: active_proj_idx,
+                        initial_prompt: String::new(),
+                        mode: SessionMode::default(),
+                        auto_launch_copilot: false,
+                        error: None,
+                    };
+                }
+            }
+        }
+    }
+
+    /// Single-row unified top toolbar: view tabs on the left + active view controls/icons on the right.
+    fn render_unified_toolbar(&mut self, ui: &mut Ui) {
+        let active_proj_idx = self.state.active_project;
+        let active_sess_idx = self
+            .state
+            .projects
+            .get(active_proj_idx)
+            .map(|p| p.active_session)
+            .unwrap_or(0);
+        let active_dir = self
+            .state
+            .projects
+            .get(active_proj_idx)
+            .map(|p| p.dir.clone());
+
+        if let Some(dir) = &active_dir {
+            match self.state.active_view {
+                ActiveView::Git => self.ensure_git_cache(dir),
+                ActiveView::Files => self.ensure_files_cache(dir),
+                ActiveView::Terminal => {}
+            }
+        }
+
+        let mut switch_to = None;
+        let mut term_action = None;
+        let mut files_action = None;
+
         Frame::new()
             .fill(theme::BG_SURFACE)
-            .inner_margin(Margin::symmetric(14, 8))
+            .inner_margin(Margin::symmetric(12, 7))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let tabs = [
@@ -401,29 +509,55 @@ impl AgentConsoleApp {
                     for (view, icon, label) in tabs {
                         let active = self.state.active_view == view;
                         if top_tab_button(ui, icon, label, active).clicked() {
-                            self.switch_view(view);
+                            switch_to = Some(view);
                         }
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
                     }
 
-                    // Active project indicator on right
-                    if let Some(proj) = self.state.projects.get(self.state.active_project) {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(theme::abbreviate_home(&proj.dir))
-                                    .font(FontId::monospace(11.5))
-                                    .color(theme::TEXT_MUTED),
+                    match self.state.active_view {
+                        ActiveView::Terminal => {
+                            let proj = self.state.projects.get(active_proj_idx);
+                            let name = proj.map(|p| p.name.as_str());
+                            let dir = proj.map(|p| p.dir.as_path());
+                            let has_session = proj.and_then(|p| p.active_session()).is_some();
+                            term_action = terminal_view::render_terminal_toolbar_controls(
+                                ui,
+                                name,
+                                dir,
+                                has_session,
                             );
-                            ui.add_space(6.0);
-                            ui.label(RichText::new("·").size(12.0).color(theme::TEXT_MUTED));
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(&proj.name)
-                                    .size(12.0)
-                                    .strong()
-                                    .color(theme::TEXT_SECONDARY),
+                        }
+                        ActiveView::Git => {
+                            ui.add_space(4.0);
+                            let (sep_rect, _) =
+                                ui.allocate_exact_size(vec2(1.0, 16.0), Sense::hover());
+                            ui.painter().line_segment(
+                                [sep_rect.center_top(), sep_rect.center_bottom()],
+                                Stroke::new(1.0, theme::BORDER_STRONG),
                             );
-                        });
+                            ui.add_space(8.0);
+                            if let Some(dir) = &active_dir
+                                && let Some(cache) = self.git_caches.get_mut(dir)
+                            {
+                                git_view::render_git_toolbar_controls(ui, dir, cache);
+                            }
+                        }
+                        ActiveView::Files => {
+                            ui.add_space(4.0);
+                            let (sep_rect, _) =
+                                ui.allocate_exact_size(vec2(1.0, 16.0), Sense::hover());
+                            ui.painter().line_segment(
+                                [sep_rect.center_top(), sep_rect.center_bottom()],
+                                Stroke::new(1.0, theme::BORDER_STRONG),
+                            );
+                            ui.add_space(8.0);
+                            if let Some(dir) = &active_dir
+                                && let Some(cache) = self.files_caches.get_mut(dir)
+                            {
+                                files_action =
+                                    files_view::render_files_toolbar_controls(ui, cache);
+                            }
+                        }
                     }
                 });
             });
@@ -436,6 +570,19 @@ impl AgentConsoleApp {
             ],
             Stroke::new(1.0, theme::BORDER),
         );
+
+        if let Some(view) = switch_to {
+            self.switch_view(view);
+        }
+        if let Some(action) = term_action {
+            self.handle_terminal_action(active_proj_idx, active_sess_idx, action);
+        }
+        if let Some(FilesViewAction::OpenNewFileModal) = files_action {
+            self.modal = ModalState::NewFile {
+                relative_path: String::new(),
+                error: None,
+            };
+        }
     }
 
     fn render_main_card(&mut self, ui: &mut Ui) {
@@ -449,7 +596,8 @@ impl AgentConsoleApp {
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
                 ui.vertical(|ui| {
-                    self.render_top_tabs(ui);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    self.render_unified_toolbar(ui);
 
                     let active_proj_idx = self.state.active_project;
                     let active_dir = self
@@ -498,47 +646,11 @@ impl AgentConsoleApp {
                             };
 
                             if let Some(action) = term_action {
-                                match action {
-                                    TerminalAction::RestartShell => {
-                                        if let Some(sess) = self
-                                            .state
-                                            .projects
-                                            .get_mut(active_proj_idx)
-                                            .and_then(|p| p.active_session_mut())
-                                        {
-                                            sess.terminal = None;
-                                        }
-                                        self.ensure_terminal_spawned(
-                                            active_proj_idx,
-                                            active_sess_idx,
-                                            None,
-                                        );
-                                    }
-                                    TerminalAction::LaunchCopilot => {
-                                        if let Some(sess) = self
-                                            .state
-                                            .projects
-                                            .get_mut(active_proj_idx)
-                                            .and_then(|p| p.active_session_mut())
-                                        {
-                                            let mode = sess.mode;
-                                            if let Some(term) = sess.terminal.as_mut() {
-                                                let _ = term.launch_copilot(mode, None);
-                                            }
-                                        }
-                                    }
-                                    TerminalAction::CreateNewSession => {
-                                        if !self.state.projects.is_empty() {
-                                            self.modal = ModalState::NewSession {
-                                                project_idx: active_proj_idx,
-                                                initial_prompt: String::new(),
-                                                mode: SessionMode::default(),
-                                                auto_launch_copilot: false,
-                                                error: None,
-                                            };
-                                        }
-                                    }
-                                }
+                                self.handle_terminal_action(
+                                    active_proj_idx,
+                                    active_sess_idx,
+                                    action,
+                                );
                             }
                         }
 
@@ -566,25 +678,16 @@ impl AgentConsoleApp {
                             if let Some(dir) = active_dir {
                                 self.ensure_files_cache(&dir);
                                 let mut layout_changed = false;
-                                let mut files_action = None;
                                 if let Some(cache) = self.files_caches.get_mut(&dir) {
-                                    let (act, changed) = files_view::render_files_view(
+                                    layout_changed = files_view::render_files_view(
                                         ui,
                                         cache,
                                         &mut self.state.layout,
                                         modal_open,
                                     );
-                                    files_action = act;
-                                    layout_changed = changed;
                                 }
                                 if layout_changed {
                                     self.save_workspace();
-                                }
-                                if let Some(FilesViewAction::OpenNewFileModal) = files_action {
-                                    self.modal = ModalState::NewFile {
-                                        relative_path: String::new(),
-                                        error: None,
-                                    };
                                 }
                             } else {
                                 empty_project_placeholder(ui);
@@ -681,8 +784,8 @@ impl eframe::App for AgentConsoleApp {
 }
 
 fn top_tab_button(ui: &mut Ui, icon: Icon, label: &str, active: bool) -> egui::Response {
-    let width = 94.0;
-    let height = 28.0;
+    let width = if label.len() <= 5 { 68.0 } else { 86.0 };
+    let height = 26.0;
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
 
     let fill = if active {

@@ -13,13 +13,92 @@ pub enum FilesViewAction {
     OpenNewFileModal,
 }
 
+/// Renders compact Files controls inside the single unified top toolbar row.
+pub fn render_files_toolbar_controls(
+    ui: &mut Ui,
+    cache: &mut ProjectFilesCache,
+) -> Option<FilesViewAction> {
+    let mut action = None;
+
+    let breadcrumb = if let Some(active) = &cache.active_doc {
+        if let Ok(rel) = active.strip_prefix(&cache.root_dir) {
+            rel.display().to_string()
+        } else {
+            theme::abbreviate_home(active)
+        }
+    } else {
+        theme::abbreviate_home(&cache.root_dir)
+    };
+    let full_path = cache
+        .active_doc
+        .as_deref()
+        .map(theme::abbreviate_home)
+        .unwrap_or_else(|| theme::abbreviate_home(&cache.root_dir));
+
+    ui.label(
+        RichText::new(breadcrumb)
+            .monospace()
+            .size(11.5)
+            .color(theme::TEXT_SECONDARY),
+    )
+    .on_hover_text(full_path);
+
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let is_dirty = cache
+            .active_doc
+            .as_ref()
+            .and_then(|p| cache.open_docs.iter().find(|d| &d.path == p))
+            .is_some_and(|d| d.is_dirty());
+
+        if theme::toolbar_icon_button_accent(
+            ui,
+            Icon::Save,
+            if is_dirty {
+                "保存未保存更改 (⌘S)"
+            } else {
+                "保存 (⌘S)"
+            },
+            is_dirty,
+        ) {
+            cache.save_active_doc();
+        }
+        ui.add_space(2.0);
+        if theme::toolbar_icon_button(ui, Icon::Plus, "新建文件") {
+            action = Some(FilesViewAction::OpenNewFileModal);
+        }
+        ui.add_space(2.0);
+        if theme::toolbar_icon_button(ui, Icon::CollapseAll, "全部折叠") {
+            cache.collapse_all();
+        }
+        ui.add_space(2.0);
+        if theme::toolbar_icon_button(ui, Icon::Refresh, "刷新文件树") {
+            cache.refresh();
+        }
+
+        if let Some(doc) = cache.active_doc_mut()
+            && matches!(doc.kind, DocumentKind::Markdown)
+        {
+            ui.add_space(4.0);
+            let (icon, tip) = if doc.markdown_preview {
+                (Icon::Edit, "切换 Markdown 编辑")
+            } else {
+                (Icon::Eye, "切换 Markdown 预览")
+            };
+            if theme::toolbar_icon_button_accent(ui, icon, tip, !doc.markdown_preview) {
+                doc.markdown_preview = !doc.markdown_preview;
+            }
+        }
+    });
+
+    action
+}
+
 pub fn render_files_view(
     ui: &mut Ui,
     cache: &mut ProjectFilesCache,
     layout: &mut PanelLayout,
     modal_open: bool,
-) -> (Option<FilesViewAction>, bool) {
-    let mut action = None;
+) -> bool {
     let mut layout_changed = false;
 
     // Cmd+S / Ctrl+S save shortcut
@@ -32,83 +111,6 @@ pub fn render_files_view(
     }
 
     ui.vertical(|ui| {
-        // Toolbar: Breadcrumb + actions
-        Frame::new()
-            .fill(theme::BG_SURFACE)
-            .inner_margin(Margin::symmetric(14, 8))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let (icon_rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                    theme::paint_icon(ui.painter(), icon_rect, Icon::Folder, theme::BLUE);
-                    ui.add_space(4.0);
-
-                    let breadcrumb = if let Some(active) = &cache.active_doc {
-                        if let Ok(rel) = active.strip_prefix(&cache.root_dir) {
-                            format!(
-                                "{} / {}",
-                                theme::abbreviate_home(&cache.root_dir),
-                                rel.display()
-                            )
-                        } else {
-                            theme::abbreviate_home(active)
-                        }
-                    } else {
-                        theme::abbreviate_home(&cache.root_dir)
-                    };
-                    ui.label(
-                        RichText::new(breadcrumb)
-                            .monospace()
-                            .size(12.0)
-                            .color(theme::TEXT_PRIMARY),
-                    );
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let is_dirty = cache
-                            .active_doc
-                            .as_ref()
-                            .and_then(|p| cache.open_docs.iter().find(|d| &d.path == p))
-                            .is_some_and(|d| d.is_dirty());
-
-                        if toolbar_btn(ui, if is_dirty { "保存 ●" } else { "保存" }, is_dirty).clicked()
-                        {
-                            cache.save_active_doc();
-                        }
-                        ui.add_space(4.0);
-                        if toolbar_btn(ui, "新建文件", false).clicked() {
-                            action = Some(FilesViewAction::OpenNewFileModal);
-                        }
-                        ui.add_space(4.0);
-                        if toolbar_btn(ui, "全部折叠", false).clicked() {
-                            cache.collapse_all();
-                        }
-                        ui.add_space(4.0);
-                        if toolbar_btn(ui, "刷新", false).clicked() {
-                            cache.refresh();
-                        }
-
-                        // Markdown preview/edit toggle
-                        if let Some(doc) = cache.active_doc_mut()
-                            && matches!(doc.kind, DocumentKind::Markdown)
-                        {
-                            ui.add_space(8.0);
-                            let label = if doc.markdown_preview {
-                                "切换编辑"
-                            } else {
-                                "切换预览"
-                            };
-                            if toolbar_btn(ui, label, !doc.markdown_preview).clicked() {
-                                doc.markdown_preview = !doc.markdown_preview;
-                            }
-                        }
-                    });
-                });
-            });
-
-        ui.painter().hline(
-            ui.available_rect_before_wrap().x_range(),
-            ui.cursor().top(),
-            Stroke::new(1.0, theme::BORDER),
-        );
 
         if let Some(err) = &cache.error {
             Frame::new()
@@ -164,7 +166,7 @@ pub fn render_files_view(
         });
     });
 
-    (action, layout_changed)
+    layout_changed
 }
 
 fn render_file_tree_pane(ui: &mut Ui, cache: &mut ProjectFilesCache, height: f32) {
@@ -427,21 +429,4 @@ fn render_editor_pane(ui: &mut Ui, cache: &mut ProjectFilesCache, total_h: f32) 
                 }
             });
         });
-}
-
-fn toolbar_btn(ui: &mut Ui, label: &str, accent: bool) -> egui::Response {
-    ui.add(
-        egui::Button::new(RichText::new(label).size(12.0).color(if accent {
-            Color32::WHITE
-        } else {
-            theme::TEXT_SECONDARY
-        }))
-        .fill(if accent { theme::ACCENT } else { theme::BG_INSET })
-        .stroke(Stroke::new(
-            1.0,
-            if accent { theme::ACCENT } else { theme::BORDER },
-        ))
-        .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-        .min_size(vec2(0.0, 24.0)),
-    )
 }

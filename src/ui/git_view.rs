@@ -10,6 +10,113 @@ use crate::git::{ChangedFileTreeNode, ProjectGitCache, RefTreeNode};
 use crate::model::PanelLayout;
 use crate::theme::{self, Icon};
 
+/// Renders compact Git controls inside the single unified top toolbar row.
+pub fn render_git_toolbar_controls(
+    ui: &mut Ui,
+    project_dir: &Path,
+    cache: &mut ProjectGitCache,
+) {
+    let current_ref_label = cache
+        .selected_ref
+        .as_deref()
+        .unwrap_or("全部分支")
+        .strip_prefix("refs/heads/")
+        .or_else(|| {
+            cache
+                .selected_ref
+                .as_deref()
+                .and_then(|r| r.strip_prefix("refs/remotes/"))
+        })
+        .or_else(|| {
+            cache
+                .selected_ref
+                .as_deref()
+                .and_then(|r| r.strip_prefix("refs/tags/"))
+        })
+        .or(cache.selected_ref.as_deref())
+        .unwrap_or("全部分支")
+        .to_string();
+
+    let mut ref_changed = false;
+    ComboBox::from_id_salt("git-ref-filter")
+        .width(135.0)
+        .selected_text(current_ref_label)
+        .show_ui(ui, |ui| {
+            if ui
+                .selectable_value(&mut cache.selected_ref, None, "全部分支与标签")
+                .changed()
+            {
+                ref_changed = true;
+            }
+            if let Some(repo) = &cache.repository {
+                for r in &repo.refs {
+                    let label = format!("{} ({})", r.name, r.kind);
+                    if ui
+                        .selectable_value(
+                            &mut cache.selected_ref,
+                            Some(r.full_name.clone()),
+                            label,
+                        )
+                        .changed()
+                    {
+                        ref_changed = true;
+                    }
+                }
+            }
+        });
+    if ref_changed {
+        cache.refresh_commits();
+    }
+
+    ui.add_space(6.0);
+
+    Frame::new()
+        .fill(theme::BG_INSET)
+        .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+        .stroke(Stroke::new(1.0, theme::BORDER))
+        .inner_margin(Margin::symmetric(6, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (icon_rect, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                theme::paint_icon(ui.painter(), icon_rect, Icon::Search, theme::TEXT_MUTED);
+                let resp = ui.add(
+                    TextEdit::singleline(&mut cache.query)
+                        .frame(Frame::NONE)
+                        .desired_width(160.0)
+                        .font(FontId::proportional(11.5))
+                        .hint_text(RichText::new("搜索提交/作者/哈希...").color(theme::TEXT_MUTED)),
+                );
+                if resp.changed() {
+                    cache.refresh_commits();
+                }
+            });
+        });
+
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        if theme::toolbar_icon_button(ui, Icon::Refresh, "刷新 Git 历史") {
+            cache.reload(project_dir);
+        }
+        if let Some(repo) = &cache.repository {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!("{} 条", cache.commits.len()))
+                    .size(11.0)
+                    .color(theme::TEXT_MUTED),
+            );
+            if !repo.branch.is_empty() {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(&repo.branch)
+                        .monospace()
+                        .size(11.0)
+                        .color(theme::GREEN),
+                )
+                .on_hover_text(format!("HEAD: {}", repo.branch));
+            }
+        }
+    });
+}
+
 pub fn render_git_view(
     ui: &mut Ui,
     project_dir: &Path,
@@ -19,139 +126,6 @@ pub fn render_git_view(
     let mut layout_changed = false;
 
     ui.vertical(|ui| {
-        // Top toolbar
-        Frame::new()
-            .fill(theme::BG_SURFACE)
-            .inner_margin(Margin::symmetric(14, 8))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    // Branch/Tag dropdown filter
-                    let current_ref_label = cache
-                        .selected_ref
-                        .as_deref()
-                        .unwrap_or("全部分支与标签")
-                        .strip_prefix("refs/heads/")
-                        .or_else(|| {
-                            cache
-                                .selected_ref
-                                .as_deref()
-                                .and_then(|r| r.strip_prefix("refs/remotes/"))
-                        })
-                        .or_else(|| {
-                            cache
-                                .selected_ref
-                                .as_deref()
-                                .and_then(|r| r.strip_prefix("refs/tags/"))
-                        })
-                        .or(cache.selected_ref.as_deref())
-                        .unwrap_or("全部分支与标签")
-                        .to_string();
-
-                    let mut ref_changed = false;
-                    ComboBox::from_id_salt("git-ref-filter")
-                        .width(170.0)
-                        .selected_text(current_ref_label)
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_value(&mut cache.selected_ref, None, "全部分支与标签")
-                                .changed()
-                            {
-                                ref_changed = true;
-                            }
-                            if let Some(repo) = &cache.repository {
-                                for r in &repo.refs {
-                                    let label = format!("{} ({})", r.name, r.kind);
-                                    if ui
-                                        .selectable_value(
-                                            &mut cache.selected_ref,
-                                            Some(r.full_name.clone()),
-                                            label,
-                                        )
-                                        .changed()
-                                    {
-                                        ref_changed = true;
-                                    }
-                                }
-                            }
-                        });
-                    if ref_changed {
-                        cache.refresh_commits();
-                    }
-
-                    ui.add_space(8.0);
-
-                    // Search box
-                    Frame::new()
-                        .fill(theme::BG_INSET)
-                        .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-                        .stroke(Stroke::new(1.0, theme::BORDER))
-                        .inner_margin(Margin::symmetric(8, 4))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let (icon_rect, _) =
-                                    ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
-                                theme::paint_icon(
-                                    ui.painter(),
-                                    icon_rect,
-                                    Icon::Search,
-                                    theme::TEXT_MUTED,
-                                );
-                                let resp = ui.add(
-                                    TextEdit::singleline(&mut cache.query)
-                                        .frame(Frame::NONE)
-                                        .desired_width(220.0)
-                                        .font(FontId::proportional(12.0))
-                                        .hint_text(
-                                            RichText::new("搜索提交信息、作者或哈希...")
-                                                .color(theme::TEXT_MUTED),
-                                        ),
-                                );
-                                if resp.changed() {
-                                    cache.refresh_commits();
-                                }
-                            });
-                        });
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("刷新").size(12.0).color(theme::TEXT_SECONDARY),
-                                )
-                                .fill(theme::BG_INSET)
-                                .stroke(Stroke::new(1.0, theme::BORDER))
-                                .corner_radius(CornerRadius::same(theme::RADIUS_SM)),
-                            )
-                            .clicked()
-                        {
-                            cache.reload(project_dir);
-                        }
-                        if let Some(repo) = &cache.repository {
-                            ui.add_space(8.0);
-                            ui.label(
-                                RichText::new(format!("{} 条提交", cache.commits.len()))
-                                    .size(11.5)
-                                    .color(theme::TEXT_MUTED),
-                            );
-                            if !repo.branch.is_empty() {
-                                ui.add_space(8.0);
-                                ui.label(
-                                    RichText::new(format!("HEAD: {}", repo.branch))
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(theme::GREEN),
-                                );
-                            }
-                        }
-                    });
-                });
-            });
-
-        ui.painter().hline(
-            ui.available_rect_before_wrap().x_range(),
-            ui.cursor().top(),
-            Stroke::new(1.0, theme::BORDER),
-        );
 
         if let Some(err) = &cache.error {
             Frame::new()

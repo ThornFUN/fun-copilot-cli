@@ -17,7 +17,6 @@ pub struct TerminalSession {
     reader: Receiver<Vec<u8>>,
     parser: vt100::Parser,
     size: (u16, u16),
-    shell_name: String,
     started_at: Instant,
     last_submit_at: Option<Instant>,
     last_typing_at: Option<Instant>,
@@ -29,10 +28,6 @@ pub struct TerminalSession {
 impl TerminalSession {
     pub fn spawn(directory: &Path) -> Result<Self, String> {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
-        let shell_name = Path::new(&shell)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "zsh".to_string());
         let size = PtySize {
             rows: 30,
             cols: 100,
@@ -93,7 +88,6 @@ impl TerminalSession {
                 2_000,
             ),
             size: (size.cols, size.rows),
-            shell_name,
             started_at: Instant::now(),
             last_submit_at: None,
             last_typing_at: None,
@@ -176,10 +170,6 @@ impl TerminalSession {
         pct.min(95) as u8
     }
 
-    pub fn shell_name(&self) -> &str {
-        &self.shell_name
-    }
-
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), String> {
         let cols = cols.clamp(20, 500);
         let rows = rows.clamp(5, 200);
@@ -218,12 +208,42 @@ impl TerminalSession {
             .map_err(|error| format!("向 Shell 写入失败：{error}"))
     }
 
+    pub fn cols(&self) -> u16 {
+        self.size.0
+    }
+
     pub fn rows(&self) -> u16 {
         self.size.1
     }
 
+    pub fn mouse_protocol(&self) -> (vt100::MouseProtocolMode, vt100::MouseProtocolEncoding) {
+        let screen = self.parser.screen();
+        (screen.mouse_protocol_mode(), screen.mouse_protocol_encoding())
+    }
+
     pub fn formatted_contents(&self) -> String {
         self.parser.screen().contents_formatted_basic()
+    }
+
+    pub fn plain_contents(&self) -> String {
+        self.parser.screen().contents()
+    }
+
+    pub fn selected_text(&self, start: (u16, u16), end: (u16, u16)) -> String {
+        let ((r0, c0), (r1, c1)) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        let end_col = c1.saturating_add(1).min(self.size.0);
+        self.parser.screen().contents_between(r0, c0, r1, end_col)
+    }
+
+    pub fn selection_delete_bytes(&self, start: (u16, u16), end: (u16, u16)) -> Option<Vec<u8>> {
+        let cursor = self.cursor_position()?;
+        let plain = self.plain_contents();
+        let lines: Vec<&str> = plain.split('\n').collect();
+        build_selection_delete_bytes(&lines, cursor, start, end)
     }
 
     pub fn cursor_position(&self) -> Option<(u16, u16)> {
@@ -268,10 +288,32 @@ pub fn build_copilot_launch_command(mode: SessionMode, initial_prompt: Option<&s
 pub fn terminal_key_bytes(key: egui::Key, modifiers: egui::Modifiers) -> Option<Vec<u8>> {
     if modifiers.ctrl {
         let control = match key {
+            egui::Key::A => 0x01,
+            egui::Key::B => 0x02,
             egui::Key::C => 0x03,
             egui::Key::D => 0x04,
-            egui::Key::Z => 0x1a,
+            egui::Key::E => 0x05,
+            egui::Key::F => 0x06,
+            egui::Key::G => 0x07,
+            egui::Key::H => 0x08,
+            egui::Key::I => 0x09,
+            egui::Key::J => 0x0a,
+            egui::Key::K => 0x0b,
             egui::Key::L => 0x0c,
+            egui::Key::M => 0x0d,
+            egui::Key::N => 0x0e,
+            egui::Key::O => 0x0f,
+            egui::Key::P => 0x10,
+            egui::Key::Q => 0x11,
+            egui::Key::R => 0x12,
+            egui::Key::S => 0x13,
+            egui::Key::T => 0x14,
+            egui::Key::U => 0x15,
+            egui::Key::V => 0x16,
+            egui::Key::W => 0x17,
+            egui::Key::X => 0x18,
+            egui::Key::Y => 0x19,
+            egui::Key::Z => 0x1a,
             _ => return None,
         };
         return Some(vec![control]);
@@ -294,6 +336,178 @@ pub fn terminal_key_bytes(key: egui::Key, modifiers: egui::Modifiers) -> Option<
         _ => return None,
     };
     Some(sequence.as_bytes().to_vec())
+}
+
+pub fn build_selection_delete_bytes(
+    lines: &[&str],
+    cursor: (u16, u16),
+    sel_start: (u16, u16),
+    sel_end: (u16, u16),
+) -> Option<Vec<u8>> {
+    let ((r0, mut c0), (r1, c1)) = if sel_start <= sel_end {
+        (sel_start, sel_end)
+    } else {
+        (sel_end, sel_start)
+    };
+
+    let min_r = r0.min(cursor.0) as usize;
+    let max_r = r1.max(cursor.0) as usize;
+    if max_r.saturating_sub(min_r) > 12 || max_r >= lines.len() {
+        return None;
+    }
+
+    // Reject if a horizontal divider separates the selection from the cursor's input box
+    for line in &lines[min_r..=max_r] {
+        let rule_chars = line
+            .chars()
+            .filter(|ch| matches!(ch, '─' | '━' | '═'))
+            .count();
+        if rule_chars >= 8 {
+            return None;
+        }
+    }
+
+    // Detect prompt gutter (e.g. "> " on first input line and "  " on wrapped lines)
+    let first_line = lines.get(min_r).copied().unwrap_or("");
+    let has_prompt_prefix = first_line.starts_with("> ") || first_line.starts_with("❯ ");
+    let gutter: u16 = if min_r < max_r {
+        if has_prompt_prefix
+            && lines[(min_r + 1)..=max_r]
+                .iter()
+                .all(|l| l.is_empty() || l.starts_with("  "))
+        {
+            2
+        } else {
+            0
+        }
+    } else {
+        if has_prompt_prefix && cursor.1 >= 2 && c0 < 2 {
+            c0 = 2;
+        }
+        0
+    };
+
+    let mut cells: Vec<(u16, u16, u16)> = Vec::new();
+    for (r, &raw_line) in lines.iter().enumerate().take(max_r + 1).skip(min_r) {
+        let row_u16 = r as u16;
+        let line = raw_line.trim_end_matches(' ');
+        let mut col = 0u16;
+        for ch in line.chars() {
+            let w = char_display_width(ch) as u16;
+            let end_col = col.saturating_add(w.saturating_sub(1));
+            if col >= gutter {
+                cells.push((row_u16, col, end_col));
+            }
+            col = col.saturating_add(w);
+        }
+        // Preserve trailing spaces up to cursor when cursor sits after trailing spaces
+        if row_u16 == cursor.0 && cursor.1 > col {
+            while col < cursor.1 {
+                if col >= gutter {
+                    cells.push((row_u16, col, col));
+                }
+                col += 1;
+            }
+        }
+    }
+
+    if cells.is_empty() {
+        return None;
+    }
+
+    let cursor_idx = cells
+        .iter()
+        .take_while(|&&(r, start_c, _)| r < cursor.0 || (r == cursor.0 && start_c < cursor.1))
+        .count();
+
+    let sel_start_idx = cells
+        .iter()
+        .position(|&(r, _, end_c)| r > r0 || (r == r0 && end_c >= c0))?;
+    let sel_end_idx = cells
+        .iter()
+        .rposition(|&(r, start_c, _)| r < r1 || (r == r1 && start_c <= c1))
+        .map(|i| i + 1)?;
+
+    if sel_end_idx <= sel_start_idx {
+        return None;
+    }
+
+    let delete_count = sel_end_idx - sel_start_idx;
+    let move_delta = sel_end_idx.abs_diff(cursor_idx);
+    if move_delta + delete_count > 2000 {
+        return None;
+    }
+
+    let mut bytes = Vec::with_capacity(move_delta * 3 + delete_count);
+    if sel_end_idx > cursor_idx {
+        for _ in 0..(sel_end_idx - cursor_idx) {
+            bytes.extend_from_slice(b"\x1b[C");
+        }
+    } else if sel_end_idx < cursor_idx {
+        for _ in 0..(cursor_idx - sel_end_idx) {
+            bytes.extend_from_slice(b"\x1b[D");
+        }
+    }
+    bytes.resize(bytes.len() + delete_count, 0x7f);
+    Some(bytes)
+}
+
+fn char_display_width(ch: char) -> usize {
+    let cp = ch as u32;
+    if (0x1100..=0x115F).contains(&cp)
+        || (0x2E80..=0xA4CF).contains(&cp)
+        || (0xAC00..=0xD7A3).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0xFE10..=0xFE19).contains(&cp)
+        || (0xFE30..=0xFE6F).contains(&cp)
+        || (0xFF00..=0xFF60).contains(&cp)
+        || (0xFFE0..=0xFFE6).contains(&cp)
+        || (0x20000..=0x2FFFD).contains(&cp)
+    {
+        2
+    } else {
+        1
+    }
+}
+
+pub fn encode_mouse_event(
+    mode: vt100::MouseProtocolMode,
+    encoding: vt100::MouseProtocolEncoding,
+    button_code: u8,
+    col_1based: u16,
+    row_1based: u16,
+    pressed: bool,
+) -> Option<Vec<u8>> {
+    if mode == vt100::MouseProtocolMode::None {
+        return None;
+    }
+    if !pressed && mode == vt100::MouseProtocolMode::Press {
+        return None;
+    }
+
+    let col = col_1based.max(1);
+    let row = row_1based.max(1);
+
+    match encoding {
+        vt100::MouseProtocolEncoding::Sgr => {
+            let suffix = if pressed { 'M' } else { 'm' };
+            Some(format!("\x1b[<{button_code};{col};{row}{suffix}").into_bytes())
+        }
+        vt100::MouseProtocolEncoding::Default => {
+            let cb = if pressed { button_code } else { 3 };
+            let cx = col.min(223) as u8;
+            let cy = row.min(223) as u8;
+            Some(vec![0x1b, b'[', b'M', cb.saturating_add(32), cx + 32, cy + 32])
+        }
+        vt100::MouseProtocolEncoding::Utf8 => {
+            let cb = if pressed { button_code } else { 3 };
+            let mut out = String::from("\x1b[M");
+            out.push(char::from_u32(u32::from(cb) + 32)?);
+            out.push(char::from_u32(u32::from(col.min(2015)) + 32)?);
+            out.push(char::from_u32(u32::from(row.min(2015)) + 32)?);
+            Some(out.into_bytes())
+        }
+    }
 }
 
 pub fn ansi_segments(line: &str) -> Vec<(String, Color32)> {
@@ -417,7 +631,8 @@ mod tests {
     use egui::{Color32, Key, Modifiers};
 
     use super::{
-        TerminalSession, ansi_segments, build_copilot_launch_command, terminal_key_bytes,
+        TerminalSession, ansi_segments, build_copilot_launch_command,
+        build_selection_delete_bytes, encode_mouse_event, terminal_key_bytes,
     };
     use crate::model::SessionMode;
 
@@ -467,6 +682,117 @@ mod tests {
                 }
             ),
             Some(vec![0x03])
+        );
+        assert_eq!(
+            terminal_key_bytes(Key::Tab, Modifiers::default()),
+            Some(b"\t".to_vec())
+        );
+        assert_eq!(
+            terminal_key_bytes(
+                Key::Tab,
+                Modifiers {
+                    shift: true,
+                    ..Default::default()
+                }
+            ),
+            Some(b"\x1b[Z".to_vec())
+        );
+        assert_eq!(
+            terminal_key_bytes(
+                Key::E,
+                Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                }
+            ),
+            Some(vec![0x05])
+        );
+    }
+
+    #[test]
+    fn encodes_sgr_and_default_mouse_events() {
+        assert_eq!(
+            encode_mouse_event(
+                vt100::MouseProtocolMode::None,
+                vt100::MouseProtocolEncoding::Sgr,
+                0,
+                10,
+                2,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            encode_mouse_event(
+                vt100::MouseProtocolMode::PressRelease,
+                vt100::MouseProtocolEncoding::Sgr,
+                0,
+                15,
+                1,
+                true,
+            ),
+            Some(b"\x1b[<0;15;1M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(
+                vt100::MouseProtocolMode::PressRelease,
+                vt100::MouseProtocolEncoding::Sgr,
+                0,
+                15,
+                1,
+                false,
+            ),
+            Some(b"\x1b[<0;15;1m".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(
+                vt100::MouseProtocolMode::PressRelease,
+                vt100::MouseProtocolEncoding::Default,
+                0,
+                1,
+                1,
+                true,
+            ),
+            Some(vec![0x1b, b'[', b'M', 32, 33, 33])
+        );
+    }
+
+    #[test]
+    fn extracts_selected_text_between_cells() {
+        let mut parser = vt100::Parser::new(
+            std::num::NonZeroU16::new(10).unwrap(),
+            std::num::NonZeroU16::new(40).unwrap(),
+            0,
+        );
+        parser.process(b"hello world\r\nsecond line");
+        let text = parser.screen().contents_between(0, 6, 0, 11);
+        assert_eq!(text, "world");
+        let multi = parser.screen().contents_between(0, 6, 1, 6);
+        assert_eq!(multi, "world\nsecond");
+    }
+
+    #[test]
+    fn builds_delete_sequence_for_middle_selection_on_input_line() {
+        // "> abcdefgh" -> cursor at end (col 10), select "cde" (cols 4..=6)
+        let lines = vec!["> abcdefgh"];
+        let bytes = build_selection_delete_bytes(&lines, (0, 10), (0, 4), (0, 6))
+            .expect("should build delete bytes");
+        // Move left 3 times (past f, g, h), then backspace 3 times (e, d, c)
+        assert_eq!(bytes, b"\x1b[D\x1b[D\x1b[D\x7f\x7f\x7f");
+
+        // Multi-line wrapped input with "> " and "  " gutter
+        let wrapped = vec!["> hello ", "  world!"];
+        // Cursor at end of line 1 (col 8), select "lo " on line 0 (cols 5..=7) -> "lo" (trimmed)
+        let bytes = build_selection_delete_bytes(&wrapped, (1, 8), (0, 5), (0, 6))
+            .expect("should handle wrapped input");
+        // Move left 6 times (past '!', 'd', 'l', 'r', 'o', 'w'), then backspace 2 times ('o', 'l')
+        assert_eq!(bytes, b"\x1b[D\x1b[D\x1b[D\x1b[D\x1b[D\x1b[D\x7f\x7f");
+
+        // Selection separated by horizontal divider is rejected
+        let separated = vec!["output text", "──────────────", "> prompt"];
+        assert_eq!(
+            build_selection_delete_bytes(&separated, (2, 8), (0, 0), (0, 5)),
+            None
         );
     }
 
