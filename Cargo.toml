@@ -1,0 +1,22 @@
+[package]
+name = "wave-native"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.95"
+
+[dependencies]
+eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow"] }
+egui = "0.37"
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+pulldown-cmark = "0.13"
+portable-pty = "0.9"
+vt100 = "0.18"
+rfd = { version = "0.15", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+codegen-units = 1
+lto = true
+strip = true

@@ -1,0 +1,316 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::terminal::TerminalSession;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ActiveView {
+    #[default]
+    Terminal,
+    Git,
+    Files,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMode {
+    pub autopilot: bool,
+    pub allow_all: bool,
+}
+
+impl Default for SessionMode {
+    fn default() -> Self {
+        Self {
+            autopilot: true,
+            allow_all: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SessionStatus {
+    #[default]
+    Ready,
+    Processing {
+        progress: u8,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Session {
+    pub title: String,
+    #[serde(default)]
+    pub status: SessionStatus,
+    #[serde(default)]
+    pub mode: SessionMode,
+    #[serde(default)]
+    pub launch_copilot: bool,
+    #[serde(default)]
+    pub time: String,
+    #[serde(skip)]
+    pub terminal: Option<TerminalSession>,
+}
+
+impl Session {
+    pub fn new(title: String, mode: SessionMode, launch_copilot: bool) -> Self {
+        Self {
+            title: summarize_title(&title),
+            status: SessionStatus::Ready,
+            mode,
+            launch_copilot,
+            time: current_time_hm(),
+            terminal: None,
+        }
+    }
+
+    pub fn effective_status(&self) -> SessionStatus {
+        if let Some(terminal) = &self.terminal
+            && terminal.is_active()
+        {
+            return SessionStatus::Processing {
+                progress: terminal.activity_progress(),
+            };
+        }
+        self.status
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Project {
+    pub name: String,
+    pub dir: PathBuf,
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default)]
+    pub sessions: Vec<Session>,
+    #[serde(default)]
+    pub active_session: usize,
+}
+
+impl Project {
+    pub fn new(name: String, dir: PathBuf) -> Self {
+        Self {
+            name,
+            dir,
+            collapsed: false,
+            sessions: Vec::new(),
+            active_session: 0,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn active_session(&self) -> Option<&Session> {
+        self.sessions.get(self.active_session)
+    }
+
+    pub fn active_session_mut(&mut self) -> Option<&mut Session> {
+        self.sessions.get_mut(self.active_session)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct PanelLayout {
+    pub sidebar_width: f32,
+    pub git_refs_width: f32,
+    pub git_commits_width: f32,
+    pub files_tree_width: f32,
+}
+
+impl Default for PanelLayout {
+    fn default() -> Self {
+        Self {
+            sidebar_width: 312.0,
+            git_refs_width: 220.0,
+            git_commits_width: 360.0,
+            files_tree_width: 280.0,
+        }
+    }
+}
+
+impl PanelLayout {
+    pub const SIDEBAR_MIN: f32 = 270.0;
+    pub const SIDEBAR_MAX: f32 = 420.0;
+    pub const GIT_REFS_MIN: f32 = 160.0;
+    pub const GIT_REFS_MAX: f32 = 360.0;
+    pub const GIT_COMMITS_MIN: f32 = 240.0;
+    pub const GIT_COMMITS_MAX: f32 = 620.0;
+    pub const FILES_TREE_MIN: f32 = 180.0;
+    pub const FILES_TREE_MAX: f32 = 480.0;
+
+    pub fn clamp(&mut self) {
+        self.sidebar_width = self.sidebar_width.clamp(Self::SIDEBAR_MIN, Self::SIDEBAR_MAX);
+        self.git_refs_width = self
+            .git_refs_width
+            .clamp(Self::GIT_REFS_MIN, Self::GIT_REFS_MAX);
+        self.git_commits_width = self
+            .git_commits_width
+            .clamp(Self::GIT_COMMITS_MIN, Self::GIT_COMMITS_MAX);
+        self.files_tree_width = self
+            .files_tree_width
+            .clamp(Self::FILES_TREE_MIN, Self::FILES_TREE_MAX);
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct WorkspaceState {
+    pub projects: Vec<Project>,
+    pub active_project: usize,
+    #[serde(default)]
+    pub active_view: ActiveView,
+    #[serde(default)]
+    pub layout: PanelLayout,
+}
+
+impl WorkspaceState {
+    pub fn default_with_dir(dir: PathBuf) -> Self {
+        let name = project_name_from_path(&dir);
+        let mut project = Project::new(name, dir);
+        project
+            .sessions
+            .push(Session::new("T1".to_string(), SessionMode::default(), false));
+        Self {
+            projects: vec![project],
+            active_project: 0,
+            active_view: ActiveView::Terminal,
+            layout: PanelLayout::default(),
+        }
+    }
+}
+
+pub struct WorkspaceStore {
+    path: PathBuf,
+}
+
+impl WorkspaceStore {
+    pub fn default_store() -> Self {
+        let base = std::env::var("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("."));
+        Self {
+            path: base
+                .join(".config")
+                .join("agent-console")
+                .join("workspace.json"),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn with_path(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    pub fn load(&self, fallback_dir: PathBuf) -> WorkspaceState {
+        let Ok(raw) = fs::read_to_string(&self.path) else {
+            return WorkspaceState::default_with_dir(fallback_dir);
+        };
+        let Ok(mut state) = serde_json::from_str::<WorkspaceState>(&raw) else {
+            return WorkspaceState::default_with_dir(fallback_dir);
+        };
+        if state.projects.is_empty() {
+            return WorkspaceState::default_with_dir(fallback_dir);
+        }
+        if state.active_project >= state.projects.len() {
+            state.active_project = 0;
+        }
+        for project in &mut state.projects {
+            if !project.sessions.is_empty() && project.active_session >= project.sessions.len() {
+                project.active_session = 0;
+            }
+        }
+        state.layout.clamp();
+        state
+    }
+
+    pub fn save(&self, state: &WorkspaceState) -> Result<(), String> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("创建配置目录失败：{error}"))?;
+        }
+        let json = serde_json::to_string_pretty(state)
+            .map_err(|error| format!("序列化工作区配置失败：{error}"))?;
+        let tmp = self.path.with_extension("json.tmp");
+        fs::write(&tmp, json).map_err(|error| format!("写入临时配置失败：{error}"))?;
+        fs::rename(&tmp, &self.path).map_err(|error| format!("保存工作区配置失败：{error}"))?;
+        Ok(())
+    }
+}
+
+pub fn project_name_from_path(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+pub fn summarize_title(input: &str) -> String {
+    let first_line = input
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("新会话");
+    first_line.to_string()
+}
+
+pub fn current_time_hm() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // Simple UTC+8 offset fallback for metadata display
+    let local_secs = secs + 8 * 3600;
+    let hours = (local_secs / 3600) % 24;
+    let minutes = (local_secs / 60) % 60;
+    format!("{hours:02}:{minutes:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::{PanelLayout, SessionMode, WorkspaceState, WorkspaceStore, summarize_title};
+
+    #[test]
+    fn summarizes_multiline_prompt_to_first_line() {
+        assert_eq!(summarize_title("\n  重构项目结构\n第二行指令"), "重构项目结构");
+    }
+
+    #[test]
+    fn clamps_panel_layout_to_prd_bounds() {
+        let mut layout = PanelLayout {
+            sidebar_width: 100.0,
+            git_refs_width: 900.0,
+            git_commits_width: 50.0,
+            files_tree_width: 999.0,
+        };
+        layout.clamp();
+        assert_eq!(layout.sidebar_width, PanelLayout::SIDEBAR_MIN);
+        assert_eq!(layout.git_refs_width, PanelLayout::GIT_REFS_MAX);
+        assert_eq!(layout.git_commits_width, PanelLayout::GIT_COMMITS_MIN);
+        assert_eq!(layout.files_tree_width, PanelLayout::FILES_TREE_MAX);
+    }
+
+    #[test]
+    fn saves_and_restores_workspace_state() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let file = std::env::temp_dir().join(format!("agent-console-test-{unique}.json"));
+        let store = WorkspaceStore::with_path(file.clone());
+
+        let mut state = WorkspaceState::default_with_dir(PathBuf::from("/tmp/demo"));
+        state.layout.git_refs_width = 250.0;
+        assert!(state.projects[0].sessions[0].mode == SessionMode::default());
+        store.save(&state).expect("save should succeed");
+
+        let loaded = store.load(PathBuf::from("/tmp/fallback"));
+        assert_eq!(loaded.projects.len(), 1);
+        assert_eq!(loaded.projects[0].name, "demo");
+        assert_eq!(loaded.layout.git_refs_width, 250.0);
+
+        let _ = std::fs::remove_file(file);
+    }
+}
