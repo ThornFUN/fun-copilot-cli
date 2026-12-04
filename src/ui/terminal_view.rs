@@ -800,32 +800,73 @@ pub fn render_terminal_view(
                     }
                 }
 
-                // Right-click context menu for copying text
-                let ctx_for_menu = ui.ctx().clone();
-                response.context_menu(|ui| {
-                    let copy_sel_btn =
-                        ui.add_enabled(selection.is_some(), egui::Button::new("复制选中内容 (⌘C)"));
-                    if copy_sel_btn.clicked() {
-                        if let Some(sel) = selection {
-                            let text = term.selected_text(sel.anchor, sel.head);
-                            if !text.is_empty() {
-                                ctx_for_menu.copy_text(text);
+                // Right-click pastes clipboard text or screenshot image directly into the terminal (no floating context menu)
+                if !modal_open && response.secondary_clicked() {
+                    *terminal_focused = true;
+                    ui.memory_mut(|m| m.request_focus(canvas_id));
+                    suppress_tui_mouse = true;
+                    paste_clipboard_into_terminal(term, &mut selection);
+                }
+
+                // Drag-and-drop files onto the terminal inserts their paths into the input
+                if !modal_open {
+                    let dropped_files = ui.ctx().input(|i| i.raw.dropped_files.clone());
+                    if !dropped_files.is_empty() {
+                        let paths: Vec<std::path::PathBuf> = dropped_files
+                            .into_iter()
+                            .map(|f| f.path().to_path_buf())
+                            .collect();
+                        let payload = format_dropped_file_paths(&paths);
+                        if !payload.is_empty() {
+                            *terminal_focused = true;
+                            ui.memory_mut(|m| m.request_focus(canvas_id));
+                            if let Some(sel) = selection.take()
+                                && let Some(bytes) =
+                                    term.selection_delete_bytes(sel.anchor, sel.head)
+                            {
+                                let _ = term.send(&bytes);
                             }
+                            let _ = term.send_paste(&payload);
                         }
-                        ui.close();
                     }
-                    if ui.button("复制全部内容").clicked() {
-                        let all = term.plain_contents();
-                        if !all.is_empty() {
-                            ctx_for_menu.copy_text(all);
-                        }
-                        ui.close();
+
+                    let hovering_files = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+                    if hovering_files {
+                        let painter = ui.painter();
+                        let drop_rect = area_rect.shrink(4.0);
+                        painter.rect_filled(
+                            drop_rect,
+                            egui::CornerRadius::same(8),
+                            theme::accent().gamma_multiply(0.10),
+                        );
+                        painter.rect_stroke(
+                            drop_rect,
+                            egui::CornerRadius::same(8),
+                            egui::Stroke::new(1.5, theme::accent()),
+                            egui::StrokeKind::Inside,
+                        );
+                        let hint_galley = painter.layout_no_wrap(
+                            "松开鼠标以插入文件路径".to_string(),
+                            egui::FontId::proportional(13.0),
+                            theme::text_primary(),
+                        );
+                        let hint_pad = egui::vec2(14.0, 8.0);
+                        let hint_size = hint_galley.size() + hint_pad * 2.0;
+                        let hint_rect = egui::Rect::from_center_size(drop_rect.center(), hint_size);
+                        painter.rect_filled(
+                            hint_rect,
+                            egui::CornerRadius::same(6),
+                            theme::bg_elevated(),
+                        );
+                        painter.rect_stroke(
+                            hint_rect,
+                            egui::CornerRadius::same(6),
+                            egui::Stroke::new(1.0, theme::accent()),
+                            egui::StrokeKind::Inside,
+                        );
+                        painter.galley(hint_rect.min + hint_pad, hint_galley, theme::text_primary());
                     }
-                    if selection.is_some() && ui.button("清除选区").clicked() {
-                        selection = None;
-                        ui.close();
-                    }
-                });
+                }
 
                 ui.ctx().data_mut(|d| {
                     if let Some(sel) = selection {
@@ -915,7 +956,6 @@ fn handle_terminal_mouse(
                 let base_btn = match button {
                     egui::PointerButton::Primary => 0u8,
                     egui::PointerButton::Middle => 1u8,
-                    egui::PointerButton::Secondary => 2u8,
                     _ => continue,
                 };
                 let (col, row) = pos_to_cell(pos);
@@ -960,6 +1000,7 @@ fn handle_terminal_input(
 ) {
     let events = ctx.input(|input| input.events.clone());
     let mut ime_handled_in_frame = false;
+    let mut paste_handled_in_frame = false;
 
     for event in events {
         match event {
@@ -1013,12 +1054,13 @@ fn handle_terminal_input(
             }
             egui::Event::Paste(text) => {
                 if !text.is_empty() {
+                    paste_handled_in_frame = true;
                     if let Some(sel) = selection.take()
                         && let Some(bytes) = term.selection_delete_bytes(sel.anchor, sel.head)
                     {
                         let _ = term.send(&bytes);
                     }
-                    let _ = term.send(text.as_bytes());
+                    let _ = term.send_paste(&text);
                 }
             }
             egui::Event::Key {
@@ -1027,7 +1069,18 @@ fn handle_terminal_input(
                 modifiers,
                 ..
             } => {
-                if !ime_preedit.is_empty() || ime_handled_in_frame || modifiers.command {
+                if !ime_preedit.is_empty() || ime_handled_in_frame {
+                    continue;
+                }
+                if modifiers.command {
+                    if key == egui::Key::V
+                        && !modifiers.ctrl
+                        && !modifiers.alt
+                        && !paste_handled_in_frame
+                    {
+                        paste_clipboard_into_terminal(term, selection);
+                        paste_handled_in_frame = true;
+                    }
                     continue;
                 }
                 if matches!(key, egui::Key::Backspace | egui::Key::Delete)
@@ -1091,3 +1144,211 @@ fn select_word_bounds(line: &str, target_col: u16) -> (u16, u16) {
     }
     (cells[start].0 as u16, cells[end].1 as u16)
 }
+
+fn paste_clipboard_into_terminal(
+    term: &mut terminal::TerminalSession,
+    selection: &mut Option<TerminalSelection>,
+) {
+    let payload = if let Some(text) = read_system_clipboard_text().filter(|t| !t.is_empty()) {
+        text
+    } else if let Some(img_path) = save_system_clipboard_image_to_temp_png() {
+        format_terminal_file_path(&img_path)
+    } else {
+        return;
+    };
+
+    if let Some(sel) = selection.take()
+        && let Some(bytes) = term.selection_delete_bytes(sel.anchor, sel.head)
+    {
+        let _ = term.send(&bytes);
+    }
+    let _ = term.send_paste(&payload);
+}
+
+fn format_terminal_file_path(path: &std::path::Path) -> String {
+    let s = path.to_string_lossy();
+    if s.chars()
+        .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '\\' | '(' | ')' | '&' | ';' | '$' | '`'))
+    {
+        let escaped = s.replace('\'', "'\\''");
+        format!("'{escaped}'")
+    } else {
+        s.into_owned()
+    }
+}
+
+fn format_dropped_file_paths(paths: &[std::path::PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| format_terminal_file_path(p))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn next_clipboard_image_temp_path() -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("copilot-paste-{ts}-{seq}.png"))
+}
+
+fn save_system_clipboard_image_to_temp_png() -> Option<std::path::PathBuf> {
+    let out_path = next_clipboard_image_temp_path();
+
+    #[cfg(target_os = "macos")]
+    {
+        let script = r#"
+ObjC.import("AppKit");
+function run(argv) {
+  const outPath = argv[0];
+  const pb = $.NSPasteboard.generalPasteboard;
+  let pngData = pb.dataForType($.NSPasteboardTypePNG);
+  if (!pngData || pngData.isNil()) {
+    const tiffData = pb.dataForType($.NSPasteboardTypeTIFF);
+    if (tiffData && !tiffData.isNil()) {
+      const rep = $.NSBitmapImageRep.imageRepWithData(tiffData);
+      if (rep && !rep.isNil()) {
+        pngData = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $());
+      }
+    }
+  }
+  if (!pngData || pngData.isNil()) {
+    return "";
+  }
+  const ok = pngData.writeToFileAtomically(outPath, true);
+  return ok ? outPath : "";
+}
+"#;
+        let output = std::process::Command::new("osascript")
+            .args(["-l", "JavaScript", "-e", script])
+            .arg(&out_path)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let written = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !written.is_empty() && out_path.is_file() {
+            Some(out_path)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        for (cmd, args) in [
+            ("wl-paste", &["--type", "image/png"][..]),
+            ("xclip", &["-selection", "clipboard", "-t", "image/png", "-o"][..]),
+        ] {
+            if let Ok(output) = std::process::Command::new(cmd).args(args).output()
+                && output.status.success()
+                && !output.stdout.is_empty()
+                && std::fs::write(&out_path, &output.stdout).is_ok()
+            {
+                return Some(out_path);
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let out_str = out_path.to_string_lossy().replace('\'', "''");
+        let ps = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; $img = [System.Windows.Forms.Clipboard]::GetImage(); if ($img -ne $null) {{ $img.Save('{out_str}', [System.Drawing.Imaging.ImageFormat]::Png); 'ok' }}"
+        );
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &ps])
+            .output()
+            .ok()?;
+        if output.status.success()
+            && String::from_utf8_lossy(&output.stdout).trim() == "ok"
+            && out_path.is_file()
+        {
+            Some(out_path)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = out_path;
+        None
+    }
+}
+
+fn read_system_clipboard_text() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("pbpaste").output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        String::from_utf8(output.stdout).ok()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for (cmd, args) in [
+            ("wl-paste", &["--no-newline"][..]),
+            ("xclip", &["-o", "-selection", "clipboard"][..]),
+            ("xsel", &["--clipboard", "--output"][..]),
+        ] {
+            if let Ok(output) = std::process::Command::new(cmd).args(args).output()
+                && output.status.success()
+                && let Ok(text) = String::from_utf8(output.stdout)
+            {
+                return Some(text);
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        String::from_utf8(output.stdout).ok()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_dropped_file_paths_and_bracketed_paste_safely() {
+        let paths = vec![
+            std::path::PathBuf::from("/tmp/screenshot.png"),
+            std::path::PathBuf::from("/Users/test/My Folder/a'b.png"),
+        ];
+        assert_eq!(
+            format_dropped_file_paths(&paths),
+            "/tmp/screenshot.png '/Users/test/My Folder/a'\\''b.png'"
+        );
+
+        assert_eq!(
+            terminal::encode_paste_bytes("/tmp/a.png", false),
+            b"/tmp/a.png".to_vec()
+        );
+        assert_eq!(
+            terminal::encode_paste_bytes("/tmp/a.png\x1b[201~injected", true),
+            b"\x1b[200~/tmp/a.pnginjected\x1b[201~".to_vec()
+        );
+    }
+}
+
+

@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
 
 #[derive(Clone, Debug)]
 pub struct GitRef {
@@ -144,6 +146,44 @@ pub struct FileDiffModalState {
     pub error: Option<String>,
 }
 
+type CommitDetailPayload = (CommitDetail, Option<String>, String);
+
+enum GitAsyncEvent {
+    Repo {
+        req_id: u64,
+        result: Result<(Repository, Vec<RefTreeNode>), String>,
+    },
+    Commits {
+        req_id: u64,
+        result: Result<Vec<GitCommit>, String>,
+    },
+    LocalChanges {
+        req_id: u64,
+        changes: LocalChanges,
+    },
+    CommitDetail {
+        req_id: u64,
+        hash: String,
+        result: Box<Result<CommitDetailPayload, String>>,
+    },
+    FileDiff {
+        req_id: u64,
+        hash: String,
+        file_path: String,
+        result: Result<String, String>,
+    },
+    LocalDiff {
+        req_id: u64,
+        file_path: String,
+        open_modal: bool,
+        state: Box<FileDiffModalState>,
+    },
+    ModalDiff {
+        req_id: u64,
+        state: Box<FileDiffModalState>,
+    },
+}
+
 #[derive(Default)]
 pub struct ProjectGitCache {
     pub view_tab: GitViewTab,
@@ -167,8 +207,26 @@ pub struct ProjectGitCache {
     pub diff_split_ratio: f32,
     pub error: Option<String>,
     pub loaded: bool,
+    pub loading_repo: bool,
+    pub loading_commits: bool,
+    pub loading_local_changes: bool,
+    pub loading_detail: bool,
+    pub loading_local_diff: bool,
+    pub loading_modal: bool,
+    detail_cache: HashMap<String, CommitDetail>,
+    diff_cache: HashMap<(String, String), String>,
+    async_tx: Option<Sender<GitAsyncEvent>>,
+    async_rx: Option<Receiver<GitAsyncEvent>>,
+    reload_gen: u64,
+    commits_gen: u64,
+    local_gen: u64,
+    detail_gen: u64,
+    file_diff_gen: u64,
+    local_diff_gen: u64,
+    modal_gen: u64,
 }
 
+#[cfg(test)]
 impl ProjectGitCache {
     pub fn load_for_dir(dir: &Path) -> Self {
         let mut cache = Self::default();
@@ -255,11 +313,6 @@ impl ProjectGitCache {
         ));
     }
 
-    pub fn open_local_diff_modal(&mut self, file_path: &str, full_context: bool) {
-        self.select_local_file(file_path, full_context);
-        self.diff_modal = self.local_diff_preview.clone();
-    }
-
     pub fn refresh_commits(&mut self) {
         let Some(root) = self.repository.as_ref().map(|r| r.root.clone()) else {
             return;
@@ -268,7 +321,6 @@ impl ProjectGitCache {
             Ok(list) => {
                 self.all_commits = list;
                 self.error = None;
-                // Force detail reload on explicit refresh
                 self.detail = None;
                 self.apply_search_filter();
             }
@@ -363,8 +415,299 @@ impl ProjectGitCache {
             }
         }
     }
+}
 
-    pub fn open_diff_modal(&mut self, file_path: &str, full_context: bool) {
+impl ProjectGitCache {
+
+    pub fn start_load(dir: &Path) -> Self {
+        let mut cache = Self::default();
+        cache.start_reload(dir);
+        cache
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.loading_repo
+            || self.loading_commits
+            || self.loading_local_changes
+            || self.loading_detail
+            || self.loading_local_diff
+            || self.loading_modal
+    }
+
+    fn ensure_async_tx(&mut self) -> Sender<GitAsyncEvent> {
+        if let Some(tx) = &self.async_tx {
+            return tx.clone();
+        }
+        let (tx, rx) = mpsc::channel();
+        self.async_tx = Some(tx.clone());
+        self.async_rx = Some(rx);
+        tx
+    }
+
+    pub fn start_reload(&mut self, dir: &Path) {
+        self.loaded = true;
+        self.reload_gen = self.reload_gen.wrapping_add(1);
+        self.commits_gen = self.commits_gen.wrapping_add(1);
+        self.local_gen = self.local_gen.wrapping_add(1);
+        self.detail_gen = self.detail_gen.wrapping_add(1);
+        self.file_diff_gen = self.file_diff_gen.wrapping_add(1);
+        self.detail_cache.clear();
+        self.diff_cache.clear();
+
+        self.loading_repo = true;
+        self.loading_commits = true;
+        self.loading_local_changes = true;
+        self.loading_detail = false;
+
+        let reload_gen = self.reload_gen;
+        let commits_gen = self.commits_gen;
+        let local_gen = self.local_gen;
+        let selected_ref = self.selected_ref.clone();
+        let dir = dir.to_path_buf();
+        let tx = self.ensure_async_tx();
+
+        thread::spawn(move || {
+            match inspect(&dir) {
+                Ok(repo) => {
+                    let root = repo.root.clone();
+                    let ref_tree = build_ref_tree(&repo);
+                    let _ = tx.send(GitAsyncEvent::Repo {
+                        req_id: reload_gen,
+                        result: Ok((repo, ref_tree)),
+                    });
+
+                    // Run local status in parallel with commit log so switching to Git is fast
+                    let tx_local = tx.clone();
+                    let root_local = root.clone();
+                    thread::spawn(move || {
+                        let changes = local_changes(&root_local);
+                        let _ = tx_local.send(GitAsyncEvent::LocalChanges {
+                            req_id: local_gen,
+                            changes,
+                        });
+                    });
+
+                    let list_res = commits(&root, selected_ref.as_deref(), "");
+                    let _ = tx.send(GitAsyncEvent::Commits {
+                        req_id: commits_gen,
+                        result: list_res,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(GitAsyncEvent::Repo {
+                        req_id: reload_gen,
+                        result: Err(err),
+                    });
+                }
+            }
+        });
+    }
+
+    pub fn start_refresh_commits(&mut self) {
+        let Some(root) = self.repository.as_ref().map(|r| r.root.clone()) else {
+            return;
+        };
+        self.commits_gen = self.commits_gen.wrapping_add(1);
+        self.loading_commits = true;
+        self.detail = None;
+        let commits_gen = self.commits_gen;
+        let selected_ref = self.selected_ref.clone();
+        let tx = self.ensure_async_tx();
+
+        thread::spawn(move || {
+            let result = commits(&root, selected_ref.as_deref(), "");
+            let _ = tx.send(GitAsyncEvent::Commits {
+                req_id: commits_gen,
+                result,
+            });
+        });
+    }
+
+    pub fn start_refresh_local_changes(&mut self) {
+        let Some(root) = self.repository.as_ref().map(|r| r.root.clone()) else {
+            self.local_changes = LocalChanges::default();
+            self.selected_local_file = None;
+            self.local_diff_preview = None;
+            return;
+        };
+        self.local_gen = self.local_gen.wrapping_add(1);
+        self.loading_local_changes = true;
+        let local_gen = self.local_gen;
+        let tx = self.ensure_async_tx();
+
+        thread::spawn(move || {
+            let changes = local_changes(&root);
+            let _ = tx.send(GitAsyncEvent::LocalChanges {
+                req_id: local_gen,
+                changes,
+            });
+        });
+    }
+
+    pub fn apply_search_filter_async(&mut self) {
+        let query = self.query.trim().to_lowercase();
+        self.commits = self
+            .all_commits
+            .iter()
+            .filter(|commit| {
+                query.is_empty()
+                    || commit.hash.to_lowercase().contains(&query)
+                    || commit.author.to_lowercase().contains(&query)
+                    || commit.subject.to_lowercase().contains(&query)
+                    || commit.author_email.to_lowercase().contains(&query)
+            })
+            .take(200)
+            .cloned()
+            .collect();
+
+        let keep = self
+            .selected_commit
+            .as_ref()
+            .is_some_and(|h| self.commits.iter().any(|c| &c.hash == h));
+        if keep && self.detail.is_some() {
+            return;
+        }
+        if !keep {
+            self.selected_commit = self.commits.first().map(|c| c.hash.clone());
+        }
+        if let Some(hash) = self.selected_commit.clone() {
+            self.start_select_commit(&hash);
+        } else {
+            self.detail = None;
+            self.selected_file = None;
+            self.diff.clear();
+            self.loading_detail = false;
+        }
+    }
+
+    pub fn start_select_commit(&mut self, hash: &str) {
+        let Some(root) = self.repository.as_ref().map(|r| r.root.clone()) else {
+            return;
+        };
+        self.selected_commit = Some(hash.to_string());
+        self.diff_modal = None;
+
+        if let Some(cached) = self.detail_cache.get(hash).cloned() {
+            let first_file = cached.files.first().map(|f| f.path.clone());
+            self.detail = Some(cached);
+            self.selected_file = first_file.clone();
+            self.diff.clear();
+            self.loading_detail = false;
+            if let Some(file) = first_file {
+                self.start_select_file(&file);
+            }
+            return;
+        }
+
+        self.detail_gen = self.detail_gen.wrapping_add(1);
+        self.loading_detail = true;
+        let detail_gen = self.detail_gen;
+        let hash_owned = hash.to_string();
+        let tx = self.ensure_async_tx();
+
+        thread::spawn(move || {
+            let result = commit_detail(&root, &hash_owned).map(|detail| {
+                let first_file = detail.files.first().map(|f| f.path.clone());
+                let diff = first_file
+                    .as_deref()
+                    .and_then(|file| file_diff(&root, &hash_owned, file).ok())
+                    .unwrap_or_default();
+                (detail, first_file, diff)
+            });
+            let _ = tx.send(GitAsyncEvent::CommitDetail {
+                req_id: detail_gen,
+                hash: hash_owned,
+                result: Box::new(result),
+            });
+        });
+    }
+
+    pub fn start_select_file(&mut self, file_path: &str) {
+        let (Some(root), Some(hash)) = (
+            self.repository.as_ref().map(|r| r.root.clone()),
+            self.selected_commit.clone(),
+        ) else {
+            return;
+        };
+        self.selected_file = Some(file_path.to_string());
+
+        let key = (hash.clone(), file_path.to_string());
+        if let Some(cached) = self.diff_cache.get(&key) {
+            self.diff = cached.clone();
+            return;
+        }
+
+        self.file_diff_gen = self.file_diff_gen.wrapping_add(1);
+        let file_diff_gen = self.file_diff_gen;
+        let file_owned = file_path.to_string();
+        let tx = self.ensure_async_tx();
+
+        thread::spawn(move || {
+            let result = file_diff(&root, &hash, &file_owned);
+            let _ = tx.send(GitAsyncEvent::FileDiff {
+                req_id: file_diff_gen,
+                hash,
+                file_path: file_owned,
+                result,
+            });
+        });
+    }
+
+    pub fn start_select_local_file(&mut self, file_path: &str, full_context: bool) {
+        self.start_local_file_diff(file_path, full_context, false);
+    }
+
+    pub fn start_open_local_diff_modal(&mut self, file_path: &str, full_context: bool) {
+        if let Some(preview) = &self.local_diff_preview
+            && preview.file_path == file_path
+            && preview.full_context == full_context
+        {
+            self.selected_local_file = Some(file_path.to_string());
+            self.diff_modal = Some(preview.clone());
+            return;
+        }
+        self.start_local_file_diff(file_path, full_context, true);
+    }
+
+    fn start_local_file_diff(&mut self, file_path: &str, full_context: bool, open_modal: bool) {
+        let Some(root) = self.repository.as_ref().map(|r| r.root.clone()) else {
+            return;
+        };
+        self.selected_local_file = Some(file_path.to_string());
+        let status = self
+            .local_changes
+            .find_file(file_path)
+            .map(|f| f.status.clone())
+            .unwrap_or_else(|| "M".to_string());
+        let is_unversioned = status == "U";
+
+        self.local_diff_gen = self.local_diff_gen.wrapping_add(1);
+        self.loading_local_diff = true;
+        if open_modal {
+            self.loading_modal = true;
+        }
+        let req_id = self.local_diff_gen;
+        let file_owned = file_path.to_string();
+        let tx = self.ensure_async_tx();
+
+        thread::spawn(move || {
+            let state = working_tree_file_diff(
+                &root,
+                &file_owned,
+                &status,
+                is_unversioned,
+                full_context,
+            );
+            let _ = tx.send(GitAsyncEvent::LocalDiff {
+                req_id,
+                file_path: file_owned,
+                open_modal,
+                state: Box::new(state),
+            });
+        });
+    }
+
+    pub fn start_open_diff_modal(&mut self, file_path: &str, full_context: bool) {
         let (Some(root), Some(hash)) = (
             self.repository.as_ref().map(|r| r.root.clone()),
             self.selected_commit.clone(),
@@ -383,34 +726,40 @@ impl ProjectGitCache {
             .map(|f| f.status.clone())
             .unwrap_or_else(|| "M".to_string());
 
-        let context_lines = if full_context { 999_999 } else { 5 };
-        match file_diff_with_context(&root, &hash, file_path, context_lines) {
-            Ok(raw_diff) => {
-                let is_binary = raw_diff.lines().any(|line| {
-                    line.starts_with("Binary files ") || line.starts_with("GIT binary patch")
-                });
-                let (rows, added_count, removed_count) = if is_binary {
-                    (Vec::new(), 0, 0)
-                } else {
-                    parse_unified_diff_side_by_side(&raw_diff)
-                };
-                self.diff_modal = Some(FileDiffModalState {
-                    file_path: file_path.to_string(),
-                    commit_hash: hash,
-                    parent_hash,
-                    status,
-                    is_working_tree: false,
-                    full_context,
-                    rows,
-                    added_count,
-                    removed_count,
-                    is_binary,
-                    error: None,
-                });
-            }
-            Err(err) => {
-                self.diff_modal = Some(FileDiffModalState {
-                    file_path: file_path.to_string(),
+        self.modal_gen = self.modal_gen.wrapping_add(1);
+        self.loading_modal = true;
+        let req_id = self.modal_gen;
+        let file_owned = file_path.to_string();
+        let tx = self.ensure_async_tx();
+
+        thread::spawn(move || {
+            let context_lines = if full_context { 999_999 } else { 5 };
+            let state = match file_diff_with_context(&root, &hash, &file_owned, context_lines) {
+                Ok(raw_diff) => {
+                    let is_binary = raw_diff.lines().any(|line| {
+                        line.starts_with("Binary files ") || line.starts_with("GIT binary patch")
+                    });
+                    let (rows, added_count, removed_count) = if is_binary {
+                        (Vec::new(), 0, 0)
+                    } else {
+                        parse_unified_diff_side_by_side(&raw_diff)
+                    };
+                    FileDiffModalState {
+                        file_path: file_owned,
+                        commit_hash: hash,
+                        parent_hash,
+                        status,
+                        is_working_tree: false,
+                        full_context,
+                        rows,
+                        added_count,
+                        removed_count,
+                        is_binary,
+                        error: None,
+                    }
+                }
+                Err(err) => FileDiffModalState {
+                    file_path: file_owned,
                     commit_hash: hash,
                     parent_hash,
                     status,
@@ -421,9 +770,199 @@ impl ProjectGitCache {
                     removed_count: 0,
                     is_binary: false,
                     error: Some(err),
-                });
+                },
+            };
+            let _ = tx.send(GitAsyncEvent::ModalDiff {
+                req_id,
+                state: Box::new(state),
+            });
+        });
+    }
+
+    /// Drains completed background Git tasks. Returns true if any state changed.
+    pub fn poll(&mut self) -> bool {
+        let mut events = Vec::new();
+        if let Some(rx) = &self.async_rx {
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
             }
         }
+        if events.is_empty() {
+            return false;
+        }
+
+        for ev in events {
+            match ev {
+                GitAsyncEvent::Repo { req_id, result } => {
+                    if req_id != self.reload_gen {
+                        continue;
+                    }
+                    self.loading_repo = false;
+                    match result {
+                        Ok((repo, ref_tree)) => {
+                            self.ref_tree = ref_tree;
+                            self.repository = Some(repo);
+                            self.error = None;
+                        }
+                        Err(err) => {
+                            self.loading_commits = false;
+                            self.loading_local_changes = false;
+                            self.loading_detail = false;
+                            self.repository = None;
+                            self.ref_tree.clear();
+                            self.all_commits.clear();
+                            self.commits.clear();
+                            self.selected_commit = None;
+                            self.detail = None;
+                            self.selected_file = None;
+                            self.diff.clear();
+                            self.local_changes = LocalChanges::default();
+                            self.selected_local_file = None;
+                            self.local_diff_preview = None;
+                            self.diff_modal = None;
+                            self.error = Some(err);
+                        }
+                    }
+                }
+                GitAsyncEvent::Commits { req_id, result } => {
+                    if req_id != self.commits_gen {
+                        continue;
+                    }
+                    self.loading_commits = false;
+                    match result {
+                        Ok(list) => {
+                            self.all_commits = list;
+                            self.error = None;
+                            self.detail = None;
+                            self.apply_search_filter_async();
+                        }
+                        Err(err) => {
+                            self.all_commits.clear();
+                            self.commits.clear();
+                            self.detail = None;
+                            self.selected_file = None;
+                            self.diff.clear();
+                            self.error = Some(err);
+                        }
+                    }
+                }
+                GitAsyncEvent::LocalChanges { req_id, changes } => {
+                    if req_id != self.local_gen {
+                        continue;
+                    }
+                    self.loading_local_changes = false;
+                    self.local_changes = changes;
+                    let keep = self
+                        .selected_local_file
+                        .as_deref()
+                        .is_some_and(|p| self.local_changes.find_file(p).is_some());
+                    if !keep {
+                        self.selected_local_file =
+                            self.local_changes.all_paths().into_iter().next();
+                        if self.selected_local_file.is_none() {
+                            self.local_diff_preview = None;
+                        }
+                    }
+                    // Only compute working-tree full-file diff when the Commit tab is actually open
+                    if self.view_tab == GitViewTab::Changes
+                        && let Some(path) = self.selected_local_file.clone()
+                    {
+                        let full_ctx = self
+                            .local_diff_preview
+                            .as_ref()
+                            .is_none_or(|d| d.full_context);
+                        self.start_select_local_file(&path, full_ctx);
+                    }
+                }
+                GitAsyncEvent::CommitDetail {
+                    req_id,
+                    hash,
+                    result,
+                } => {
+                    if req_id != self.detail_gen {
+                        continue;
+                    }
+                    self.loading_detail = false;
+                    match *result {
+                        Ok((detail, first_file, diff)) => {
+                            if self.detail_cache.len() >= 64 {
+                                self.detail_cache.clear();
+                            }
+                            self.detail_cache.insert(hash.clone(), detail.clone());
+                            if let Some(ref f) = first_file {
+                                if self.diff_cache.len() >= 128 {
+                                    self.diff_cache.clear();
+                                }
+                                self.diff_cache.insert((hash, f.clone()), diff.clone());
+                            }
+                            self.detail = Some(detail);
+                            self.selected_file = first_file;
+                            self.diff = diff;
+                            self.error = None;
+                        }
+                        Err(err) => {
+                            self.detail = None;
+                            self.selected_file = None;
+                            self.diff.clear();
+                            self.error = Some(err);
+                        }
+                    }
+                }
+                GitAsyncEvent::FileDiff {
+                    req_id,
+                    hash,
+                    file_path,
+                    result,
+                } => {
+                    if req_id != self.file_diff_gen {
+                        continue;
+                    }
+                    match result {
+                        Ok(diff) => {
+                            if self.diff_cache.len() >= 128 {
+                                self.diff_cache.clear();
+                            }
+                            self.diff_cache.insert((hash, file_path), diff.clone());
+                            self.diff = diff;
+                            self.error = None;
+                        }
+                        Err(err) => {
+                            self.diff.clear();
+                            self.error = Some(err);
+                        }
+                    }
+                }
+                GitAsyncEvent::LocalDiff {
+                    req_id,
+                    file_path,
+                    open_modal,
+                    state,
+                } => {
+                    if req_id != self.local_diff_gen {
+                        continue;
+                    }
+                    self.loading_local_diff = false;
+                    if open_modal {
+                        self.loading_modal = false;
+                    }
+                    let state = *state;
+                    if self.selected_local_file.as_deref() == Some(file_path.as_str()) {
+                        self.local_diff_preview = Some(state.clone());
+                    }
+                    if open_modal {
+                        self.diff_modal = Some(state);
+                    }
+                }
+                GitAsyncEvent::ModalDiff { req_id, state } => {
+                    if req_id != self.modal_gen {
+                        continue;
+                    }
+                    self.loading_modal = false;
+                    self.diff_modal = Some(*state);
+                }
+            }
+        }
+        true
     }
 }
 
@@ -721,11 +1260,16 @@ pub fn commits(
     selected_ref: Option<&str>,
     query: &str,
 ) -> Result<Vec<GitCommit>, String> {
+    let max_count = if query.trim().is_empty() {
+        "--max-count=200"
+    } else {
+        "--max-count=500"
+    };
     let mut args = vec![
         "log".to_string(),
         "--date=iso-strict".to_string(),
         "--format=%H%x00%P%x00%an%x00%ae%x00%aI%x00%ar%x00%s%x00%D".to_string(),
-        "--max-count=500".to_string(),
+        max_count.to_string(),
     ];
     if let Some(selected_ref) = selected_ref {
         if !valid_ref(selected_ref) {
@@ -1544,6 +2088,23 @@ mod tests {
         cache.apply_search_filter();
         assert!(cache.commits.is_empty());
         assert!(cache.detail.is_none());
+
+        // Non-blocking async start_load returns immediately and populates via poll()
+        let mut async_cache = super::ProjectGitCache::start_load(&repository.root);
+        assert!(async_cache.is_loading());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while async_cache.is_loading() && std::time::Instant::now() < deadline {
+            async_cache.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        async_cache.poll();
+        assert!(!async_cache.is_loading());
+        assert!(async_cache.repository.is_some());
+        assert_eq!(async_cache.commits.len(), 2);
+        assert!(async_cache.detail.is_some());
+        assert_eq!(async_cache.local_changes.total_count(), 2);
+        // On default Log tab, working-tree full diff is lazily deferred until Changes tab is opened
+        assert!(async_cache.local_diff_preview.is_none());
     }
 
     #[test]

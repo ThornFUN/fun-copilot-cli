@@ -354,6 +354,27 @@ pub fn install_system_cjk_font(context: &Context) -> Result<(), String> {
         }
     }
 
+    let symbol_candidates = [
+        "/System/Library/Fonts/Apple Symbols.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
+    ];
+    for path_str in symbol_candidates {
+        if let Ok(sym_font) = std::fs::read(Path::new(path_str)) {
+            let sym_name = "system-symbols".to_string();
+            definitions.font_data.insert(
+                sym_name.clone(),
+                Arc::new(egui::FontData::from_owned(sym_font)),
+            );
+            for family in [egui::FontFamily::Monospace, egui::FontFamily::Proportional] {
+                if let Some(list) = definitions.families.get_mut(&family) {
+                    list.push(sym_name.clone());
+                }
+            }
+            break;
+        }
+    }
+
     context.set_fonts(definitions);
     if !loaded_cjk {
         return Err("未能加载系统中文字体，中文可能显示异常".to_string());
@@ -837,8 +858,8 @@ mod tests {
         let mut output = context.run_ui(egui::RawInput::default(), |_| {});
         output.textures_delta.clear();
         let has_glyphs = context.fonts_mut(|fonts| {
-            fonts.has_glyphs(&egui::FontId::proportional(14.0), "中文终端")
-                && fonts.has_glyphs(&egui::FontId::monospace(14.0), "中文终端")
+            fonts.has_glyphs(&egui::FontId::proportional(14.0), "中文终端⎇⠋")
+                && fonts.has_glyphs(&egui::FontId::monospace(14.0), "中文终端⎇⠋❯✓⚠⌘")
         });
         assert!(has_glyphs);
     }

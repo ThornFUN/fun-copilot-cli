@@ -146,7 +146,7 @@ impl AgentConsoleApp {
 
     fn ensure_git_cache(&mut self, project_dir: &PathBuf) {
         if !self.git_caches.contains_key(project_dir) {
-            let cache = ProjectGitCache::load_for_dir(project_dir);
+            let cache = ProjectGitCache::start_load(project_dir);
             self.git_caches.insert(project_dir.clone(), cache);
         }
     }
@@ -798,17 +798,37 @@ impl eframe::App for AgentConsoleApp {
             }
         }
 
+        // Drain background Git & Files task results so UI updates immediately without blocking
+        let mut any_bg_updated = false;
+        let mut any_bg_loading = false;
+        for cache in self.git_caches.values_mut() {
+            if cache.poll() {
+                any_bg_updated = true;
+            }
+            if cache.is_loading() {
+                any_bg_loading = true;
+            }
+        }
+        for cache in self.files_caches.values_mut() {
+            if cache.poll() {
+                any_bg_updated = true;
+            }
+            if cache.is_loading() {
+                any_bg_loading = true;
+            }
+        }
+
         // Persist layout changes once the user releases pointer drag instead of every frame
         if self.layout_dirty && !ctx.input(|i| i.pointer.any_down()) {
             self.layout_dirty = false;
             self.save_workspace();
         }
 
-        // Adaptive repaint cadence: immediate on active PTY output, 60ms while processing, 250ms when idle
-        let repaint_interval = if any_pty_output {
+        // Adaptive repaint cadence: immediate on active PTY/bg output, 32ms while processing/loading, 250ms when idle
+        let repaint_interval = if any_pty_output || any_bg_updated {
             Duration::from_millis(16)
-        } else if any_processing {
-            Duration::from_millis(60)
+        } else if any_processing || any_bg_loading {
+            Duration::from_millis(32)
         } else {
             Duration::from_millis(250)
         };

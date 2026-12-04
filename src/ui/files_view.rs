@@ -81,29 +81,46 @@ pub fn render_files_toolbar_controls(
             cache.refresh();
         }
 
-        if let Some(doc) = cache.active_doc_mut()
-            && matches!(
+        if let Some(doc) = cache.active_doc_mut() {
+            if matches!(
                 doc.kind,
                 DocumentKind::Markdown
                     | DocumentKind::Html
                     | DocumentKind::Mermaid
                     | DocumentKind::Svg
-            )
-        {
-            ui.add_space(4.0);
-            let label = match doc.kind {
-                DocumentKind::Html => "HTML",
-                DocumentKind::Mermaid => "图表",
-                DocumentKind::Svg => "SVG",
-                _ => "Markdown",
-            };
-            let (icon, tip) = if doc.markdown_preview {
-                (Icon::Edit, format!("切换 {label} 编辑"))
-            } else {
-                (Icon::Eye, format!("切换 {label} 预览"))
-            };
-            if theme::toolbar_icon_button_accent(ui, icon, &tip, !doc.markdown_preview) {
-                doc.markdown_preview = !doc.markdown_preview;
+            ) {
+                ui.add_space(4.0);
+                let label = match doc.kind {
+                    DocumentKind::Html => "HTML",
+                    DocumentKind::Mermaid => "图表",
+                    DocumentKind::Svg => "SVG",
+                    _ => "Markdown",
+                };
+                let (icon, tip) = if doc.markdown_preview {
+                    (Icon::Edit, format!("切换 {label} 源码"))
+                } else {
+                    (Icon::Eye, format!("切换 {label} 预览"))
+                };
+                if theme::toolbar_icon_button_accent(ui, icon, &tip, !doc.markdown_preview) {
+                    doc.markdown_preview = !doc.markdown_preview;
+                }
+            } else if matches!(doc.kind, DocumentKind::Text)
+                && doc.can_edit_text
+                && (doc.byte_len > files::LARGE_TEXT_PREVIEW_BYTES
+                    || doc.line_count() > files::LARGE_TEXT_PREVIEW_LINES)
+            {
+                ui.add_space(4.0);
+                let (icon, tip) = if doc.fast_text_preview {
+                    (Icon::Edit, "切换到编辑模式")
+                } else {
+                    (Icon::Eye, "切换回极速预览")
+                };
+                if theme::toolbar_icon_button_accent(ui, icon, tip, !doc.fast_text_preview) {
+                    doc.fast_text_preview = !doc.fast_text_preview;
+                    if doc.fast_text_preview {
+                        doc.rebuild_line_index();
+                    }
+                }
             }
         }
     });
@@ -244,61 +261,63 @@ fn render_tree_node(
         *scrolled_to_target = true;
     }
 
-    let bg = if selected {
-        theme::accent_bg()
-    } else if response.hovered() {
-        theme::bg_hover()
-    } else {
-        Color32::TRANSPARENT
-    };
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(theme::RADIUS_SM), bg);
-
-    let indent = 6.0 + (depth as f32) * 16.0;
-    if node.is_dir {
-        theme::paint_chevron(
-            ui.painter(),
-            egui::pos2(rect.left() + indent + 4.0, rect.center().y),
-            !node.collapsed,
-            theme::text_muted(),
-        );
-        let folder = egui::Rect::from_center_size(
-            egui::pos2(rect.left() + indent + 18.0, rect.center().y),
-            vec2(12.0, 12.0),
-        );
-        theme::paint_icon(ui.painter(), folder, Icon::Folder, theme::text_secondary());
-    } else {
-        let file_rect = egui::Rect::from_center_size(
-            egui::pos2(rect.left() + indent + 16.0, rect.center().y),
-            vec2(11.0, 11.0),
-        );
-        theme::paint_icon(ui.painter(), file_rect, Icon::File, theme::text_muted());
-    }
-
-    let name_x = rect.left() + indent + 29.0;
-    let max_w = (rect.right() - name_x - 24.0).max(20.0);
-    let font = FontId::proportional(12.5);
-    let display = theme::truncate_text_to_width(ui.painter(), &node.name, font.clone(), max_w);
-    ui.painter().text(
-        egui::pos2(name_x, rect.center().y),
-        Align2::LEFT_CENTER,
-        display,
-        font,
-        if selected {
-            theme::text_primary()
+    if ui.is_rect_visible(rect) {
+        let bg = if selected {
+            theme::accent_bg()
+        } else if response.hovered() {
+            theme::bg_hover()
         } else {
-            theme::text_secondary()
-        },
-    );
+            Color32::TRANSPARENT
+        };
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(theme::RADIUS_SM), bg);
 
-    if let Some(status) = &node.git_status {
+        let indent = 6.0 + (depth as f32) * 16.0;
+        if node.is_dir {
+            theme::paint_chevron(
+                ui.painter(),
+                egui::pos2(rect.left() + indent + 4.0, rect.center().y),
+                !node.collapsed,
+                theme::text_muted(),
+            );
+            let folder = egui::Rect::from_center_size(
+                egui::pos2(rect.left() + indent + 18.0, rect.center().y),
+                vec2(12.0, 12.0),
+            );
+            theme::paint_icon(ui.painter(), folder, Icon::Folder, theme::text_secondary());
+        } else {
+            let file_rect = egui::Rect::from_center_size(
+                egui::pos2(rect.left() + indent + 16.0, rect.center().y),
+                vec2(11.0, 11.0),
+            );
+            theme::paint_icon(ui.painter(), file_rect, Icon::File, theme::text_muted());
+        }
+
+        let name_x = rect.left() + indent + 29.0;
+        let max_w = (rect.right() - name_x - 24.0).max(20.0);
+        let font = FontId::proportional(12.5);
+        let display = theme::truncate_text_to_width(ui.painter(), &node.name, font.clone(), max_w);
         ui.painter().text(
-            egui::pos2(rect.right() - 8.0, rect.center().y),
-            Align2::RIGHT_CENTER,
-            status,
-            FontId::monospace(11.0),
-            files::file_badge_color(status),
+            egui::pos2(name_x, rect.center().y),
+            Align2::LEFT_CENTER,
+            display,
+            font,
+            if selected {
+                theme::text_primary()
+            } else {
+                theme::text_secondary()
+            },
         );
+
+        if let Some(status) = &node.git_status {
+            ui.painter().text(
+                egui::pos2(rect.right() - 8.0, rect.center().y),
+                Align2::RIGHT_CENTER,
+                status,
+                FontId::monospace(11.0),
+                files::file_badge_color(status),
+            );
+        }
     }
 
     if response.clicked() {
@@ -434,6 +453,51 @@ fn render_editor_pane(ui: &mut Ui, cache: &mut ProjectFilesCache, total_h: f32) 
         return;
     };
 
+    if matches!(doc.kind, DocumentKind::Loading) {
+        ui.allocate_ui_with_layout(
+            vec2(body_w, body_h),
+            Layout::centered_and_justified(egui::Direction::TopDown),
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "正在后台加载 {}（{}）…",
+                            doc.name,
+                            files::format_byte_size(doc.byte_len)
+                        ))
+                        .size(13.0)
+                        .color(theme::text_secondary()),
+                    );
+                });
+            },
+        );
+        return;
+    }
+
+    let use_virtualized_text = match doc.kind {
+        DocumentKind::Image(_) | DocumentKind::Loading => false,
+        DocumentKind::Markdown
+        | DocumentKind::Html
+        | DocumentKind::Mermaid
+        | DocumentKind::Svg
+            if doc.markdown_preview =>
+        {
+            false
+        }
+        DocumentKind::Markdown
+        | DocumentKind::Html
+        | DocumentKind::Mermaid
+        | DocumentKind::Svg
+        | DocumentKind::Text => doc.fast_text_preview || !doc.can_edit_text,
+    };
+
+    if use_virtualized_text {
+        render_virtualized_text_preview(ui, doc, body_w, body_h);
+        return;
+    }
+
     ScrollArea::vertical()
         .id_salt(("files-editor-body", &doc.path))
         .max_height(body_h)
@@ -444,6 +508,7 @@ fn render_editor_pane(ui: &mut Ui, cache: &mut ProjectFilesCache, total_h: f32) 
                 ui.set_min_width(inner_w);
                 ui.set_max_width(inner_w);
                 match &doc.kind {
+                    DocumentKind::Loading => {}
                     DocumentKind::Image(img) => {
                         let texture = doc.texture.get_or_insert_with(|| {
                             ui.ctx().load_texture(
@@ -460,7 +525,7 @@ fn render_editor_pane(ui: &mut Ui, cache: &mut ProjectFilesCache, total_h: f32) 
                         });
                     }
                     DocumentKind::Markdown if doc.markdown_preview => {
-                        files::render_markdown(ui, &doc.content, doc.path.parent());
+                        files::render_markdown_doc(ui, doc);
                     }
                     DocumentKind::Html if doc.markdown_preview => {
                         files::render_html_preview(ui, doc);
@@ -476,7 +541,7 @@ fn render_editor_pane(ui: &mut Ui, cache: &mut ProjectFilesCache, total_h: f32) 
                     | DocumentKind::Mermaid
                     | DocumentKind::Svg
                     | DocumentKind::Text => {
-                        ui.add(
+                        let resp = ui.add(
                             TextEdit::multiline(&mut doc.content)
                                 .font(FontId::monospace(13.0))
                                 .code_editor()
@@ -484,8 +549,145 @@ fn render_editor_pane(ui: &mut Ui, cache: &mut ProjectFilesCache, total_h: f32) 
                                 .desired_width(f32::INFINITY)
                                 .desired_rows(32),
                         );
+                        if resp.changed() {
+                            doc.mark_content_modified();
+                        }
                     }
                 }
             });
         });
+}
+
+fn render_virtualized_text_preview(
+    ui: &mut Ui,
+    doc: &mut files::OpenDocument,
+    body_w: f32,
+    body_h: f32,
+) {
+    let total_lines = doc.line_count();
+    let size_label = files::format_byte_size(doc.byte_len);
+
+    // Compact banner explaining fast virtualized preview
+    Frame::new()
+        .fill(theme::bg_inset())
+        .inner_margin(Margin::symmetric(14, 6))
+        .show(ui, |ui| {
+            ui.set_min_width((body_w - 28.0).max(160.0));
+            ui.horizontal(|ui| {
+                let info = if doc.can_edit_text {
+                    format!("大文件极速只读预览 · {total_lines} 行 · {size_label}")
+                } else {
+                    format!(
+                        "超大文件极速只读预览 · {total_lines} 行 · {size_label}（已锁定只读防止编辑卡顿）"
+                    )
+                };
+                ui.label(
+                    RichText::new(info)
+                        .size(11.5)
+                        .color(theme::text_secondary()),
+                );
+                if doc.can_edit_text {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("切换到编辑模式")
+                                        .size(11.0)
+                                        .color(theme::accent()),
+                                )
+                                .fill(theme::accent_bg())
+                                .stroke(Stroke::new(1.0, theme::accent_border()))
+                                .corner_radius(CornerRadius::same(4)),
+                            )
+                            .clicked()
+                        {
+                            doc.fast_text_preview = false;
+                        }
+                    });
+                }
+            });
+        });
+
+    ui.painter().hline(
+        ui.available_rect_before_wrap().x_range(),
+        ui.cursor().top(),
+        Stroke::new(1.0, theme::border()),
+    );
+
+    let scroll_h = (body_h - 34.0).max(80.0);
+    let row_h = 19.5_f32;
+    let digits = total_lines.max(1).ilog10() as usize + 1;
+    let gutter_w = ((digits as f32) * 8.0 + 22.0).max(46.0);
+    let mono_font = FontId::monospace(12.5);
+    let line_num_font = FontId::monospace(11.5);
+
+    ScrollArea::both()
+        .id_salt(("files-fast-preview", &doc.path))
+        .max_height(scroll_h)
+        .auto_shrink([false, false])
+        .show_rows(ui, row_h, total_lines, |ui, row_range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let min_row_w = (body_w - 16.0).max(200.0);
+
+            for line_idx in row_range {
+                let raw_line = doc.line_str(line_idx);
+                let display_line = truncate_long_preview_line(raw_line);
+                let line_w = (gutter_w + 16.0 + (display_line.len() as f32) * 7.8).max(min_row_w);
+                let (rect, response) =
+                    ui.allocate_exact_size(vec2(line_w, row_h), Sense::click());
+
+                if ui.is_rect_visible(rect) {
+                    let painter = ui.painter();
+                    if response.hovered() {
+                        painter.rect_filled(rect, 0, theme::bg_hover());
+                    }
+                    let gutter_rect = egui::Rect::from_min_size(
+                        rect.min,
+                        vec2(gutter_w, row_h),
+                    );
+                    painter.rect_filled(gutter_rect, 0, theme::bg_inset());
+                    painter.vline(
+                        gutter_rect.right(),
+                        rect.y_range(),
+                        Stroke::new(1.0, theme::border()),
+                    );
+                    painter.text(
+                        egui::pos2(gutter_rect.right() - 8.0, rect.center().y),
+                        Align2::RIGHT_CENTER,
+                        (line_idx + 1).to_string(),
+                        line_num_font.clone(),
+                        theme::text_muted(),
+                    );
+                    painter.text(
+                        egui::pos2(gutter_rect.right() + 10.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        display_line,
+                        mono_font.clone(),
+                        theme::text_primary(),
+                    );
+                }
+            }
+        });
+}
+
+fn truncate_long_preview_line(line: &str) -> std::borrow::Cow<'_, str> {
+    if line.len() <= files::MAX_FAST_PREVIEW_LINE_CHARS {
+        return std::borrow::Cow::Borrowed(line);
+    }
+    let mut cut_byte = line.len();
+    for (char_count, (byte_idx, _)) in line.char_indices().enumerate() {
+        if char_count == files::MAX_FAST_PREVIEW_LINE_CHARS {
+            cut_byte = byte_idx;
+            break;
+        }
+    }
+    if cut_byte == line.len() {
+        std::borrow::Cow::Borrowed(line)
+    } else {
+        let total_chars = line.chars().count();
+        std::borrow::Cow::Owned(format!(
+            "{}  … [该行共 {total_chars} 字符，已截断显示]",
+            &line[..cut_byte]
+        ))
+    }
 }

@@ -4,7 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::hash::{Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use egui::{
@@ -18,6 +18,12 @@ use crate::model::ThemeMode;
 use crate::theme;
 
 const MAX_PREVIEW_BYTES: u64 = 10 * 1024 * 1024;
+pub const LARGE_TEXT_PREVIEW_BYTES: usize = 64 * 1024;
+pub const LARGE_TEXT_PREVIEW_LINES: usize = 1_500;
+pub const MAX_EDITABLE_TEXT_BYTES: usize = 512 * 1024;
+pub const MAX_EDITABLE_TEXT_LINES: usize = 8_000;
+const ASYNC_LOAD_BYTES_THRESHOLD: u64 = 256 * 1024;
+pub const MAX_FAST_PREVIEW_LINE_CHARS: usize = 1_200;
 
 #[derive(Clone, Debug)]
 pub struct FileTreeNode {
@@ -31,6 +37,7 @@ pub struct FileTreeNode {
 }
 
 pub enum DocumentKind {
+    Loading,
     Markdown,
     Html,
     Mermaid,
@@ -44,8 +51,14 @@ pub struct OpenDocument {
     pub name: String,
     pub content: String,
     pub saved_content: String,
+    pub byte_len: usize,
+    pub line_ranges: Vec<(usize, usize)>,
     pub kind: DocumentKind,
     pub markdown_preview: bool,
+    pub fast_text_preview: bool,
+    pub can_edit_text: bool,
+    pub content_hash: u64,
+    pub markdown_cache: Option<CachedMarkdown>,
     #[allow(dead_code)]
     pub git_status: Option<String>,
     pub texture: Option<egui::TextureHandle>,
@@ -53,18 +66,97 @@ pub struct OpenDocument {
 
 impl OpenDocument {
     pub fn is_dirty(&self) -> bool {
-        !matches!(self.kind, DocumentKind::Image(_)) && self.content != self.saved_content
+        if matches!(self.kind, DocumentKind::Image(_) | DocumentKind::Loading)
+            || !self.can_edit_text
+        {
+            return false;
+        }
+        self.content != self.saved_content
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.line_ranges.len()
+    }
+
+    pub fn line_str(&self, line_idx: usize) -> &str {
+        self.line_ranges
+            .get(line_idx)
+            .and_then(|&(start, end)| self.content.get(start..end))
+            .unwrap_or("")
+    }
+
+    pub fn mark_content_modified(&mut self) {
+        self.byte_len = self.content.len();
+        self.content_hash = hash_str(&self.content);
+        self.markdown_cache = None;
+    }
+
+    pub fn rebuild_line_index(&mut self) {
+        self.byte_len = self.content.len();
+        self.line_ranges = compute_line_ranges(&self.content);
     }
 
     pub fn save(&mut self) -> Result<(), String> {
-        if matches!(self.kind, DocumentKind::Image(_)) {
+        if matches!(self.kind, DocumentKind::Image(_) | DocumentKind::Loading)
+            || !self.can_edit_text
+        {
             return Ok(());
         }
         fs::write(&self.path, &self.content)
             .map_err(|error| format!("保存文件失败（{}）：{error}", self.name))?;
         self.saved_content = self.content.clone();
+        self.rebuild_line_index();
+        self.content_hash = hash_str(&self.content);
         Ok(())
     }
+}
+
+pub fn compute_line_ranges(text: &str) -> Vec<(usize, usize)> {
+    if text.is_empty() {
+        return vec![(0, 0)];
+    }
+    let bytes = text.as_bytes();
+    let mut ranges = Vec::with_capacity((bytes.len() / 48).clamp(16, 65_536));
+    let mut start = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            let end = if idx > start && bytes[idx - 1] == b'\r' {
+                idx - 1
+            } else {
+                idx
+            };
+            ranges.push((start, end));
+            start = idx + 1;
+        }
+    }
+    if start <= bytes.len() {
+        let end = if bytes.len() > start && bytes[bytes.len() - 1] == b'\r' {
+            bytes.len() - 1
+        } else {
+            bytes.len()
+        };
+        if start < bytes.len() || ranges.is_empty() {
+            ranges.push((start, end));
+        }
+    }
+    ranges
+}
+
+pub fn format_byte_size(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.2} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+enum FileLoadEvent {
+    Loaded {
+        path: PathBuf,
+        result: Result<OpenDocument, String>,
+    },
 }
 
 pub struct ProjectFilesCache {
@@ -76,10 +168,14 @@ pub struct ProjectFilesCache {
     pub pending_scroll_to_path: Option<PathBuf>,
     pub git_status: HashMap<String, String>,
     pub error: Option<String>,
+    tx: mpsc::Sender<FileLoadEvent>,
+    rx: mpsc::Receiver<FileLoadEvent>,
+    loading_paths: HashSet<PathBuf>,
 }
 
 impl ProjectFilesCache {
     pub fn load(root_dir: &Path) -> Self {
+        let (tx, rx) = mpsc::channel();
         let mut cache = Self {
             root_dir: root_dir.to_path_buf(),
             nodes: Vec::new(),
@@ -89,6 +185,9 @@ impl ProjectFilesCache {
             pending_scroll_to_path: None,
             git_status: HashMap::new(),
             error: None,
+            tx,
+            rx,
+            loading_paths: HashSet::new(),
         };
         cache.refresh();
         if let Some(first_md) = cache.find_initial_doc() {
@@ -97,7 +196,45 @@ impl ProjectFilesCache {
         cache
     }
 
+    pub fn is_loading(&self) -> bool {
+        !self.loading_paths.is_empty()
+    }
+
+    pub fn poll(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(event) = self.rx.try_recv() {
+            changed = true;
+            match event {
+                FileLoadEvent::Loaded { path, result } => {
+                    self.loading_paths.remove(&path);
+                    match result {
+                        Ok(doc) => {
+                            if let Some(slot) = self.open_docs.iter_mut().find(|d| d.path == path) {
+                                *slot = doc;
+                            }
+                            self.error = None;
+                        }
+                        Err(err) => {
+                            self.open_docs
+                                .retain(|d| !(d.path == path && matches!(d.kind, DocumentKind::Loading)));
+                            if self.active_doc.as_ref() == Some(&path)
+                                && !self.open_docs.iter().any(|d| d.path == path)
+                            {
+                                self.active_doc = self.open_docs.first().map(|d| d.path.clone());
+                            }
+                            self.error = Some(err);
+                        }
+                    }
+                }
+            }
+        }
+        changed
+    }
+
     pub fn refresh(&mut self) {
+        if let Ok(mut img_cache) = markdown_image_cache().lock() {
+            img_cache.retain(|k, _| !k.starts_with("local::"));
+        }
         let mut expanded = HashSet::new();
         fn collect_expanded(nodes: &[FileTreeNode], out: &mut HashSet<PathBuf>) {
             for node in nodes {
@@ -287,6 +424,57 @@ impl ProjectFilesCache {
             self.error = None;
             return;
         }
+        let metadata = match fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(error) => {
+                self.error = Some(format!("读取文件属性失败：{error}"));
+                return;
+            }
+        };
+        if metadata.len() > MAX_PREVIEW_BYTES {
+            self.error = Some("仅支持打开不超过 10 MiB 的文件".to_string());
+            return;
+        }
+
+        if is_image(path) || metadata.len() > ASYNC_LOAD_BYTES_THRESHOLD {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            let doc_path = path.to_path_buf();
+            self.open_docs.push(OpenDocument {
+                path: doc_path.clone(),
+                name,
+                content: String::new(),
+                saved_content: String::new(),
+                byte_len: metadata.len() as usize,
+                line_ranges: Vec::new(),
+                kind: DocumentKind::Loading,
+                markdown_preview: false,
+                fast_text_preview: false,
+                can_edit_text: false,
+                content_hash: 0,
+                markdown_cache: None,
+                git_status: None,
+                texture: None,
+            });
+            self.active_doc = Some(doc_path.clone());
+            self.error = None;
+            self.loading_paths.insert(doc_path.clone());
+
+            let tx = self.tx.clone();
+            let root_dir = self.root_dir.clone();
+            let git_status = self.git_status.clone();
+            std::thread::spawn(move || {
+                let result = load_document(&doc_path, &root_dir, &git_status);
+                let _ = tx.send(FileLoadEvent::Loaded {
+                    path: doc_path,
+                    result,
+                });
+            });
+            return;
+        }
+
         match load_document(path, &self.root_dir, &self.git_status) {
             Ok(doc) => {
                 let doc_path = doc.path.clone();
@@ -299,6 +487,7 @@ impl ProjectFilesCache {
     }
 
     pub fn close_doc(&mut self, path: &Path) {
+        self.loading_paths.remove(path);
         self.open_docs.retain(|doc| doc.path != path);
         if self.active_doc.as_deref() == Some(path) {
             self.active_doc = self.open_docs.first().map(|d| d.path.clone());
@@ -474,11 +663,17 @@ pub fn load_document(
             name,
             content: String::new(),
             saved_content: String::new(),
+            byte_len: bytes.len(),
+            line_ranges: Vec::new(),
             kind: DocumentKind::Image(ColorImage::from_rgba_unmultiplied(
                 [rgba.width() as usize, rgba.height() as usize],
                 rgba.as_raw(),
             )),
             markdown_preview: false,
+            fast_text_preview: false,
+            can_edit_text: false,
+            content_hash: 0,
+            markdown_cache: None,
             git_status: status,
             texture: None,
         });
@@ -488,15 +683,37 @@ pub fn load_document(
     }
     let content =
         String::from_utf8(bytes).map_err(|_| "文件不是有效的 UTF-8 文本".to_string())?;
+    let byte_len = content.len();
+    let line_ranges = compute_line_ranges(&content);
+    let line_count = line_ranges.len();
+    let is_large_text =
+        byte_len > LARGE_TEXT_PREVIEW_BYTES || line_count > LARGE_TEXT_PREVIEW_LINES;
+    let can_edit_text =
+        byte_len <= MAX_EDITABLE_TEXT_BYTES && line_count <= MAX_EDITABLE_TEXT_LINES;
+    let content_hash = hash_str(&content);
+
     let md = is_markdown(path);
     let html = is_html(path);
     let mermaid = is_mermaid_file(path);
     let svg = is_svg(path);
+    let markdown_cache = if md {
+        Some(CachedMarkdown::parse(&content, content_hash))
+    } else {
+        None
+    };
+    let saved_content = if can_edit_text {
+        content.clone()
+    } else {
+        String::new()
+    };
+
     Ok(OpenDocument {
         path: path.to_path_buf(),
         name,
-        saved_content: content.clone(),
+        saved_content,
         content,
+        byte_len,
+        line_ranges,
         kind: if md {
             DocumentKind::Markdown
         } else if html {
@@ -509,6 +726,10 @@ pub fn load_document(
             DocumentKind::Text
         },
         markdown_preview: md || html || mermaid || svg,
+        fast_text_preview: is_large_text,
+        can_edit_text,
+        content_hash,
+        markdown_cache,
         git_status: status,
         texture: None,
     })
@@ -993,12 +1214,14 @@ fn rasterize_mermaid_diagram(
     rasterize_svg_str(&svg, Some(bg))
 }
 
-struct CachedMermaidDiagram {
-    texture: TextureHandle,
-    logical_size: [f32; 2],
+enum DiagramCacheEntry {
+    Loading,
+    ReadyImage(ColorImage, [f32; 2]),
+    ReadyTexture(TextureHandle, [f32; 2]),
+    Error(String),
 }
 
-type MermaidCacheMap = HashMap<(u64, ThemeMode), Result<CachedMermaidDiagram, String>>;
+type MermaidCacheMap = HashMap<(u64, ThemeMode), DiagramCacheEntry>;
 
 fn mermaid_cache() -> &'static Mutex<MermaidCacheMap> {
     static CACHE: OnceLock<Mutex<MermaidCacheMap>> = OnceLock::new();
@@ -1020,43 +1243,57 @@ pub fn render_mermaid_block(ui: &mut Ui, source: &str) {
         .ctx()
         .data(|d| d.get_temp::<bool>(actual_size_id).unwrap_or(false));
 
-    let cached_hit = {
-        let cache = mermaid_cache().lock().unwrap_or_else(|e| e.into_inner());
-        cache.get(&key).map(|entry| match entry {
-            Ok(item) => Ok((item.texture.id(), item.logical_size)),
-            Err(err) => Err(err.clone()),
-        })
-    };
-
-    let render_result = match cached_hit {
-        Some(res) => res,
-        None => {
-            let built = rasterize_mermaid_diagram(source, mode).map(|(img, logical_size)| {
+    let mut trigger_render = false;
+    let render_result = {
+        let mut cache = mermaid_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get_mut(&key) {
+            if matches!(entry, DiagramCacheEntry::ReadyImage(_, _))
+                && let Some(DiagramCacheEntry::ReadyImage(img, logical_size)) = cache.remove(&key)
+            {
                 let tex = ui.ctx().load_texture(
                     format!("mermaid-{}-{mode:?}", key.0),
                     img,
                     TextureOptions::LINEAR,
                 );
-                CachedMermaidDiagram {
-                    texture: tex,
-                    logical_size,
+                cache.insert(key, DiagramCacheEntry::ReadyTexture(tex, logical_size));
+            }
+            match cache.get(&key) {
+                Some(DiagramCacheEntry::Loading) => Ok(None),
+                Some(DiagramCacheEntry::ReadyTexture(tex, logical_size)) => {
+                    Ok(Some((tex.id(), *logical_size)))
                 }
-            });
-            let out = match &built {
-                Ok(item) => Ok((item.texture.id(), item.logical_size)),
-                Err(err) => Err(err.clone()),
-            };
-            let mut cache = mermaid_cache().lock().unwrap_or_else(|e| e.into_inner());
+                Some(DiagramCacheEntry::Error(err)) => Err(err.clone()),
+                _ => Ok(None),
+            }
+        } else {
             if cache.len() >= 64 {
                 cache.clear();
             }
-            cache.insert(key, built);
-            out
+            cache.insert(key, DiagramCacheEntry::Loading);
+            trigger_render = true;
+            Ok(None)
         }
     };
 
+    if trigger_render {
+        let source_owned = source.to_string();
+        let ctx_clone = ui.ctx().clone();
+        std::thread::spawn(move || {
+            let built = rasterize_mermaid_diagram(&source_owned, mode);
+            {
+                let mut cache = mermaid_cache().lock().unwrap_or_else(|e| e.into_inner());
+                let entry = match built {
+                    Ok((img, logical_size)) => DiagramCacheEntry::ReadyImage(img, logical_size),
+                    Err(err) => DiagramCacheEntry::Error(err),
+                };
+                cache.insert(key, entry);
+            }
+            ctx_clone.request_repaint();
+        });
+    }
+
     match render_result {
-        Ok((tex_id, [logical_w, logical_h])) => {
+        Ok(Some((tex_id, [logical_w, logical_h]))) => {
             Frame::new()
                 .fill(theme::bg_elevated())
                 .corner_radius(CornerRadius::same(theme::RADIUS_MD))
@@ -1152,6 +1389,26 @@ pub fn render_mermaid_block(ui: &mut Ui, source: &str) {
                 });
             ui.add_space(10.0);
         }
+        Ok(None) => {
+            ui.ctx().request_repaint_after(Duration::from_millis(80));
+            Frame::new()
+                .fill(theme::bg_elevated())
+                .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+                .inner_margin(Margin::symmetric(14, 12))
+                .stroke(Stroke::new(1.0, theme::border()))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!("正在后台渲染 {diagram_label}…"))
+                                .size(12.0)
+                                .color(theme::text_secondary()),
+                        );
+                    });
+                });
+            ui.add_space(10.0);
+        }
         Err(err) => {
             Frame::new()
                 .fill(theme::bg_code_block())
@@ -1178,7 +1435,7 @@ pub fn render_mermaid_block(ui: &mut Ui, source: &str) {
     }
 }
 
-type SvgCacheMap = HashMap<(u64, ThemeMode), Result<CachedMermaidDiagram, String>>;
+type SvgCacheMap = HashMap<(u64, ThemeMode), DiagramCacheEntry>;
 
 fn svg_preview_cache() -> &'static Mutex<SvgCacheMap> {
     static CACHE: OnceLock<Mutex<SvgCacheMap>> = OnceLock::new();
@@ -1188,43 +1445,58 @@ fn svg_preview_cache() -> &'static Mutex<SvgCacheMap> {
 pub fn render_svg_preview(ui: &mut Ui, svg_source: &str) {
     let mode = theme::current_mode();
     let key = (hash_str(svg_source), mode);
-    let cached_hit = {
-        let cache = svg_preview_cache().lock().unwrap_or_else(|e| e.into_inner());
-        cache.get(&key).map(|entry| match entry {
-            Ok(item) => Ok((item.texture.id(), item.logical_size)),
-            Err(err) => Err(err.clone()),
-        })
-    };
 
-    let render_result = match cached_hit {
-        Some(res) => res,
-        None => {
-            let built = rasterize_svg_str(svg_source, None).map(|(img, logical_size)| {
+    let mut trigger_render = false;
+    let render_result = {
+        let mut cache = svg_preview_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get_mut(&key) {
+            if matches!(entry, DiagramCacheEntry::ReadyImage(_, _))
+                && let Some(DiagramCacheEntry::ReadyImage(img, logical_size)) = cache.remove(&key)
+            {
                 let tex = ui.ctx().load_texture(
                     format!("svg-{}-{mode:?}", key.0),
                     img,
                     TextureOptions::LINEAR,
                 );
-                CachedMermaidDiagram {
-                    texture: tex,
-                    logical_size,
+                cache.insert(key, DiagramCacheEntry::ReadyTexture(tex, logical_size));
+            }
+            match cache.get(&key) {
+                Some(DiagramCacheEntry::Loading) => Ok(None),
+                Some(DiagramCacheEntry::ReadyTexture(tex, logical_size)) => {
+                    Ok(Some((tex.id(), *logical_size)))
                 }
-            });
-            let out = match &built {
-                Ok(item) => Ok((item.texture.id(), item.logical_size)),
-                Err(err) => Err(err.clone()),
-            };
-            let mut cache = svg_preview_cache().lock().unwrap_or_else(|e| e.into_inner());
+                Some(DiagramCacheEntry::Error(err)) => Err(err.clone()),
+                _ => Ok(None),
+            }
+        } else {
             if cache.len() >= 64 {
                 cache.clear();
             }
-            cache.insert(key, built);
-            out
+            cache.insert(key, DiagramCacheEntry::Loading);
+            trigger_render = true;
+            Ok(None)
         }
     };
 
+    if trigger_render {
+        let svg_owned = svg_source.to_string();
+        let ctx_clone = ui.ctx().clone();
+        std::thread::spawn(move || {
+            let built = rasterize_svg_str(&svg_owned, None);
+            {
+                let mut cache = svg_preview_cache().lock().unwrap_or_else(|e| e.into_inner());
+                let entry = match built {
+                    Ok((img, logical_size)) => DiagramCacheEntry::ReadyImage(img, logical_size),
+                    Err(err) => DiagramCacheEntry::Error(err),
+                };
+                cache.insert(key, entry);
+            }
+            ctx_clone.request_repaint();
+        });
+    }
+
     match render_result {
-        Ok((tex_id, [logical_w, logical_h])) => {
+        Ok(Some((tex_id, [logical_w, logical_h]))) => {
             Frame::new()
                 .fill(theme::bg_elevated())
                 .corner_radius(CornerRadius::same(theme::RADIUS_MD))
@@ -1240,6 +1512,25 @@ pub fn render_svg_preview(ui: &mut Ui, svg_source: &str) {
                     };
                     ui.centered_and_justified(|ui| {
                         ui.image((tex_id, display_size));
+                    });
+                });
+        }
+        Ok(None) => {
+            ui.ctx().request_repaint_after(Duration::from_millis(80));
+            Frame::new()
+                .fill(theme::bg_inset())
+                .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+                .inner_margin(Margin::symmetric(14, 12))
+                .stroke(Stroke::new(1.0, theme::border()))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("正在后台渲染 SVG 预览…")
+                                .size(12.5)
+                                .color(theme::text_secondary()),
+                        );
                     });
                 });
         }
@@ -1466,26 +1757,7 @@ fn render_markdown_image(ui: &mut Ui, src: &str, alt: &str, title: &str, base_di
         let base_str = base_dir
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let clean = trimmed
-            .strip_prefix("file://")
-            .unwrap_or(trimmed)
-            .split(['?', '#'])
-            .next()
-            .unwrap_or(trimmed);
-        let decoded = percent_decode_path(clean);
-        let resolved = if Path::new(&decoded).is_absolute() {
-            PathBuf::from(&decoded)
-        } else if let Some(dir) = base_dir {
-            dir.join(&decoded)
-        } else {
-            PathBuf::from(&decoded)
-        };
-        let mtime = fs::metadata(&resolved)
-            .and_then(|m| m.modified())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).map_err(|_| std::io::Error::other("time")))
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        format!("local::{base_str}::{trimmed}::{mtime}")
+        format!("local::{base_str}::{trimmed}")
     };
 
     let mut trigger_async_load = false;
@@ -1513,41 +1785,20 @@ fn render_markdown_image(ui: &mut Ui, src: &str, alt: &str, title: &str, base_di
             Some(MarkdownImageEntry::Loading) => Ok(None),
             Some(MarkdownImageEntry::Error(err)) => Err(err.clone()),
             None => {
-                if is_remote {
-                    cache.insert(cache_key.clone(), MarkdownImageEntry::Loading);
-                    trigger_async_load = true;
-                    Ok(None)
-                } else {
-                    match load_markdown_image_data(trimmed, base_dir) {
-                        Ok((img, size)) => {
-                            let tex = ui.ctx().load_texture(
-                                format!("md-img-{}", hash_str(&cache_key)),
-                                img,
-                                TextureOptions::LINEAR,
-                            );
-                            let id = tex.id();
-                            cache.insert(
-                                cache_key.clone(),
-                                MarkdownImageEntry::ReadyTexture(tex, size),
-                            );
-                            Ok(Some((id, size)))
-                        }
-                        Err(err) => {
-                            cache.insert(cache_key.clone(), MarkdownImageEntry::Error(err.clone()));
-                            Err(err)
-                        }
-                    }
-                }
+                cache.insert(cache_key.clone(), MarkdownImageEntry::Loading);
+                trigger_async_load = true;
+                Ok(None)
             }
         }
     };
 
     if trigger_async_load {
         let src_owned = trimmed.to_string();
+        let base_dir_owned = base_dir.map(Path::to_path_buf);
         let key_owned = cache_key.clone();
         let ctx_clone = ui.ctx().clone();
         std::thread::spawn(move || {
-            let res = load_markdown_image_data(&src_owned, None);
+            let res = load_markdown_image_data(&src_owned, base_dir_owned.as_deref());
             {
                 let mut cache = markdown_image_cache().lock().unwrap_or_else(|e| e.into_inner());
                 let entry = match res {
@@ -1889,10 +2140,55 @@ pub fn render_html_preview(ui: &mut Ui, doc: &OpenDocument) {
     }
 }
 
-pub fn render_markdown(ui: &mut Ui, source: &str, base_dir: Option<&Path>) {
-    let content_max_w = ui.available_width().max(180.0);
-    ui.set_max_width(content_max_w);
+#[derive(Clone, Debug)]
+enum MarkdownBlock {
+    Heading {
+        level: HeadingLevel,
+        text: String,
+    },
+    Paragraph(String),
+    BlockQuote(String),
+    ListItem(String),
+    CodeBlock {
+        code: String,
+    },
+    Mermaid(String),
+    Table(MarkdownTable),
+    Image {
+        url: String,
+        alt: String,
+        title: String,
+    },
+    Rule,
+}
 
+pub struct CachedMarkdown {
+    hash: u64,
+    blocks: Vec<MarkdownBlock>,
+    last_width: f32,
+    block_heights: Vec<Option<f32>>,
+}
+
+impl CachedMarkdown {
+    pub fn parse(source: &str, hash: u64) -> Self {
+        let blocks = parse_markdown_blocks(source);
+        let block_heights = vec![None; blocks.len()];
+        Self {
+            hash,
+            blocks,
+            last_width: 0.0,
+            block_heights,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+}
+
+fn parse_markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
+    let mut blocks = Vec::new();
     let mut heading_level: Option<HeadingLevel> = None;
     let mut in_code_block = false;
     let mut code_block_lang = String::new();
@@ -1910,90 +2206,27 @@ pub fn render_markdown(ui: &mut Ui, source: &str, base_dir: Option<&Path>) {
     let mut in_table_cell = false;
     let mut current_cell = String::new();
 
-    let flush_paragraph = |ui: &mut Ui,
-                           text: &mut String,
-                           heading: Option<HeadingLevel>,
-                           blockquote: bool,
-                           list_item: bool| {
+    let flush_text = |blocks: &mut Vec<MarkdownBlock>,
+                      text: &mut String,
+                      heading: Option<HeadingLevel>,
+                      blockquote: bool,
+                      list_item: bool| {
         if text.trim().is_empty() {
             text.clear();
             return;
         }
         let content = std::mem::take(text);
         if let Some(level) = heading {
-            let (size, top_space) = match level {
-                HeadingLevel::H1 => (24.0, 4.0),
-                HeadingLevel::H2 => (18.0, 16.0),
-                HeadingLevel::H3 => (15.5, 12.0),
-                _ => (14.0, 8.0),
-            };
-            ui.add_space(top_space);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(content)
-                        .size(size)
-                        .strong()
-                        .color(theme::text_primary()),
-                )
-                .wrap(),
-            );
-            ui.add_space(6.0);
-        } else if blockquote {
-            let quote_w = ui.available_width().max(160.0);
-            Frame::new()
-                .fill(theme::bg_inset())
-                .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-                .inner_margin(Margin::symmetric(14, 10))
-                .stroke(Stroke::new(1.0, theme::border()))
-                .show(ui, |ui| {
-                    ui.set_max_width((quote_w - 28.0).max(120.0));
-                    ui.horizontal_top(|ui| {
-                        let (bar, _) = ui.allocate_exact_size(
-                            egui::vec2(3.0, 18.0),
-                            egui::Sense::hover(),
-                        );
-                        ui.painter().rect_filled(bar, 2, theme::accent());
-                        ui.add_space(6.0);
-                        ui.vertical(|ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(content)
-                                        .size(13.5)
-                                        .color(theme::text_secondary()),
-                                )
-                                .wrap(),
-                            );
-                        });
-                    });
-                });
-            ui.add_space(8.0);
-        } else if list_item {
-            ui.horizontal_top(|ui| {
-                ui.add_space(12.0);
-                ui.label(RichText::new("•").size(13.5).color(theme::accent()));
-                ui.add_space(4.0);
-                ui.vertical(|ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(content)
-                                .size(13.5)
-                                .color(theme::text_secondary()),
-                        )
-                        .wrap(),
-                    );
-                });
+            blocks.push(MarkdownBlock::Heading {
+                level,
+                text: content,
             });
-            ui.add_space(3.0);
+        } else if blockquote {
+            blocks.push(MarkdownBlock::BlockQuote(content));
+        } else if list_item {
+            blocks.push(MarkdownBlock::ListItem(content));
         } else {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(content)
-                        .size(13.5)
-                        .color(theme::text_secondary()),
-                )
-                .wrap(),
-            );
-            ui.add_space(8.0);
+            blocks.push(MarkdownBlock::Paragraph(content));
         }
     };
 
@@ -2002,7 +2235,13 @@ pub fn render_markdown(ui: &mut Ui, source: &str, base_dir: Option<&Path>) {
             Event::Start(Tag::Image {
                 dest_url, title, ..
             }) => {
-                flush_paragraph(ui, &mut current_text, heading_level, in_blockquote, in_list_item);
+                flush_text(
+                    &mut blocks,
+                    &mut current_text,
+                    heading_level,
+                    in_blockquote,
+                    in_list_item,
+                );
                 in_image = true;
                 image_url = dest_url.to_string();
                 image_title = title.to_string();
@@ -2010,28 +2249,39 @@ pub fn render_markdown(ui: &mut Ui, source: &str, base_dir: Option<&Path>) {
             }
             Event::End(TagEnd::Image) => {
                 in_image = false;
-                let url = std::mem::take(&mut image_url);
-                let alt = std::mem::take(&mut image_alt);
-                let title = std::mem::take(&mut image_title);
-                render_markdown_image(ui, &url, &alt, &title, base_dir);
+                blocks.push(MarkdownBlock::Image {
+                    url: std::mem::take(&mut image_url),
+                    alt: std::mem::take(&mut image_alt),
+                    title: std::mem::take(&mut image_title),
+                });
             }
             Event::Html(html) | Event::InlineHtml(html) => {
                 let imgs = extract_html_img_tags(&html);
                 if !imgs.is_empty() {
-                    flush_paragraph(
-                        ui,
+                    flush_text(
+                        &mut blocks,
                         &mut current_text,
                         heading_level,
                         in_blockquote,
                         in_list_item,
                     );
                     for (src, alt) in imgs {
-                        render_markdown_image(ui, &src, &alt, "", base_dir);
+                        blocks.push(MarkdownBlock::Image {
+                            url: src,
+                            alt,
+                            title: String::new(),
+                        });
                     }
                 }
             }
             Event::Start(Tag::Table(alignments)) => {
-                flush_paragraph(ui, &mut current_text, heading_level, in_blockquote, in_list_item);
+                flush_text(
+                    &mut blocks,
+                    &mut current_text,
+                    heading_level,
+                    in_blockquote,
+                    in_list_item,
+                );
                 active_table = Some(MarkdownTable {
                     alignments,
                     headers: Vec::new(),
@@ -2040,7 +2290,7 @@ pub fn render_markdown(ui: &mut Ui, source: &str, base_dir: Option<&Path>) {
             }
             Event::End(TagEnd::Table) => {
                 if let Some(table) = active_table.take() {
-                    render_markdown_table(ui, &table);
+                    blocks.push(MarkdownBlock::Table(table));
                 }
                 in_table_head = false;
                 in_table_cell = false;
@@ -2079,31 +2329,73 @@ pub fn render_markdown(ui: &mut Ui, source: &str, base_dir: Option<&Path>) {
                 current_row.push(std::mem::take(&mut current_cell));
             }
             Event::Start(Tag::Heading { level, .. }) => {
-                flush_paragraph(ui, &mut current_text, heading_level, in_blockquote, in_list_item);
+                flush_text(
+                    &mut blocks,
+                    &mut current_text,
+                    heading_level,
+                    in_blockquote,
+                    in_list_item,
+                );
                 heading_level = Some(level);
             }
             Event::End(TagEnd::Heading(_)) => {
-                flush_paragraph(ui, &mut current_text, heading_level, in_blockquote, in_list_item);
+                flush_text(
+                    &mut blocks,
+                    &mut current_text,
+                    heading_level,
+                    in_blockquote,
+                    in_list_item,
+                );
                 heading_level = None;
             }
             Event::Start(Tag::Paragraph) => {}
             Event::End(TagEnd::Paragraph) => {
-                flush_paragraph(ui, &mut current_text, heading_level, in_blockquote, in_list_item);
+                flush_text(
+                    &mut blocks,
+                    &mut current_text,
+                    heading_level,
+                    in_blockquote,
+                    in_list_item,
+                );
             }
             Event::Start(Tag::BlockQuote(_)) => {
-                flush_paragraph(ui, &mut current_text, heading_level, in_blockquote, in_list_item);
+                flush_text(
+                    &mut blocks,
+                    &mut current_text,
+                    heading_level,
+                    in_blockquote,
+                    in_list_item,
+                );
                 in_blockquote = true;
             }
             Event::End(TagEnd::BlockQuote(_)) => {
-                flush_paragraph(ui, &mut current_text, heading_level, in_blockquote, in_list_item);
+                flush_text(
+                    &mut blocks,
+                    &mut current_text,
+                    heading_level,
+                    in_blockquote,
+                    in_list_item,
+                );
                 in_blockquote = false;
             }
             Event::Start(Tag::Item) => {
-                flush_paragraph(ui, &mut current_text, heading_level, in_blockquote, in_list_item);
+                flush_text(
+                    &mut blocks,
+                    &mut current_text,
+                    heading_level,
+                    in_blockquote,
+                    in_list_item,
+                );
                 in_list_item = true;
             }
             Event::End(TagEnd::Item) => {
-                flush_paragraph(ui, &mut current_text, heading_level, in_blockquote, in_list_item);
+                flush_text(
+                    &mut blocks,
+                    &mut current_text,
+                    heading_level,
+                    in_blockquote,
+                    in_list_item,
+                );
                 in_list_item = false;
             }
             Event::TaskListMarker(checked) => {
@@ -2115,7 +2407,13 @@ pub fn render_markdown(ui: &mut Ui, source: &str, base_dir: Option<&Path>) {
                 }
             }
             Event::Start(Tag::CodeBlock(kind)) => {
-                flush_paragraph(ui, &mut current_text, heading_level, in_blockquote, in_list_item);
+                flush_text(
+                    &mut blocks,
+                    &mut current_text,
+                    heading_level,
+                    in_blockquote,
+                    in_list_item,
+                );
                 in_code_block = true;
                 code_block_lang = match kind {
                     CodeBlockKind::Fenced(lang) => lang.to_string(),
@@ -2128,27 +2426,9 @@ pub fn render_markdown(ui: &mut Ui, source: &str, base_dir: Option<&Path>) {
                 let code = std::mem::take(&mut code_buffer);
                 let lang = std::mem::take(&mut code_block_lang);
                 if is_mermaid_block(&lang, &code) {
-                    render_mermaid_block(ui, &code);
+                    blocks.push(MarkdownBlock::Mermaid(code));
                 } else {
-                    Frame::new()
-                        .fill(theme::bg_code_block())
-                        .corner_radius(CornerRadius::same(theme::RADIUS_MD))
-                        .inner_margin(Margin::symmetric(14, 12))
-                        .stroke(Stroke::new(1.0, theme::border()))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            egui::ScrollArea::horizontal()
-                                .id_salt(("md-code-block", ui.next_auto_id()))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(code.trim_end())
-                                            .monospace()
-                                            .size(12.5)
-                                            .color(theme::text_primary()),
-                                    );
-                                });
-                        });
-                    ui.add_space(10.0);
+                    blocks.push(MarkdownBlock::CodeBlock { code });
                 }
             }
             Event::Text(text) => {
@@ -2183,19 +2463,194 @@ pub fn render_markdown(ui: &mut Ui, source: &str, base_dir: Option<&Path>) {
                 }
             }
             Event::Rule => {
-                flush_paragraph(ui, &mut current_text, heading_level, in_blockquote, in_list_item);
-                ui.add_space(6.0);
-                ui.painter().hline(
-                    ui.available_rect_before_wrap().x_range(),
-                    ui.cursor().top(),
-                    Stroke::new(1.0, theme::border()),
+                flush_text(
+                    &mut blocks,
+                    &mut current_text,
+                    heading_level,
+                    in_blockquote,
+                    in_list_item,
                 );
-                ui.add_space(10.0);
+                blocks.push(MarkdownBlock::Rule);
             }
             _ => {}
         }
     }
-    flush_paragraph(ui, &mut current_text, heading_level, in_blockquote, in_list_item);
+    flush_text(
+        &mut blocks,
+        &mut current_text,
+        heading_level,
+        in_blockquote,
+        in_list_item,
+    );
+    blocks
+}
+
+fn render_single_markdown_block(
+    ui: &mut Ui,
+    block: &MarkdownBlock,
+    block_idx: usize,
+    base_dir: Option<&Path>,
+) {
+    match block {
+        MarkdownBlock::Heading { level, text } => {
+            let (size, top_space) = match level {
+                HeadingLevel::H1 => (24.0, 4.0),
+                HeadingLevel::H2 => (18.0, 16.0),
+                HeadingLevel::H3 => (15.5, 12.0),
+                _ => (14.0, 8.0),
+            };
+            ui.add_space(top_space);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(text)
+                        .size(size)
+                        .strong()
+                        .color(theme::text_primary()),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0);
+        }
+        MarkdownBlock::BlockQuote(content) => {
+            let quote_w = ui.available_width().max(160.0);
+            Frame::new()
+                .fill(theme::bg_inset())
+                .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+                .inner_margin(Margin::symmetric(14, 10))
+                .stroke(Stroke::new(1.0, theme::border()))
+                .show(ui, |ui| {
+                    ui.set_max_width((quote_w - 28.0).max(120.0));
+                    ui.horizontal_top(|ui| {
+                        let (bar, _) = ui.allocate_exact_size(
+                            egui::vec2(3.0, 18.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect_filled(bar, 2, theme::accent());
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(content)
+                                        .size(13.5)
+                                        .color(theme::text_secondary()),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    });
+                });
+            ui.add_space(8.0);
+        }
+        MarkdownBlock::ListItem(content) => {
+            ui.horizontal_top(|ui| {
+                ui.add_space(12.0);
+                ui.label(RichText::new("•").size(13.5).color(theme::accent()));
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(content)
+                                .size(13.5)
+                                .color(theme::text_secondary()),
+                        )
+                        .wrap(),
+                    );
+                });
+            });
+            ui.add_space(3.0);
+        }
+        MarkdownBlock::Paragraph(content) => {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(content)
+                        .size(13.5)
+                        .color(theme::text_secondary()),
+                )
+                .wrap(),
+            );
+            ui.add_space(8.0);
+        }
+        MarkdownBlock::CodeBlock { code } => {
+            Frame::new()
+                .fill(theme::bg_code_block())
+                .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+                .inner_margin(Margin::symmetric(14, 12))
+                .stroke(Stroke::new(1.0, theme::border()))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    egui::ScrollArea::horizontal()
+                        .id_salt(("md-code-block", block_idx))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(code.trim_end())
+                                    .monospace()
+                                    .size(12.5)
+                                    .color(theme::text_primary()),
+                            );
+                        });
+                });
+            ui.add_space(10.0);
+        }
+        MarkdownBlock::Mermaid(code) => {
+            render_mermaid_block(ui, code);
+        }
+        MarkdownBlock::Table(table) => {
+            render_markdown_table(ui, table);
+        }
+        MarkdownBlock::Image { url, alt, title } => {
+            render_markdown_image(ui, url, alt, title, base_dir);
+        }
+        MarkdownBlock::Rule => {
+            ui.add_space(6.0);
+            ui.painter().hline(
+                ui.available_rect_before_wrap().x_range(),
+                ui.cursor().top(),
+                Stroke::new(1.0, theme::border()),
+            );
+            ui.add_space(10.0);
+        }
+    }
+}
+
+pub fn render_markdown_doc(ui: &mut Ui, doc: &mut OpenDocument) {
+    let content_max_w = ui.available_width().max(180.0);
+    ui.set_max_width(content_max_w);
+
+    let needs_parse = doc
+        .markdown_cache
+        .as_ref()
+        .is_none_or(|c| c.hash != doc.content_hash);
+    if needs_parse {
+        doc.markdown_cache = Some(CachedMarkdown::parse(&doc.content, doc.content_hash));
+    }
+
+    let base_dir = doc.path.parent().map(Path::to_path_buf);
+    let Some(cache) = doc.markdown_cache.as_mut() else {
+        return;
+    };
+
+    if (content_max_w - cache.last_width).abs() > 4.0 {
+        cache.last_width = content_max_w;
+        cache.block_heights.fill(None);
+    }
+
+    let clip_rect = ui.clip_rect().expand(180.0);
+    for (idx, block) in cache.blocks.iter().enumerate() {
+        let start_y = ui.cursor().top();
+        if let Some(known_h) = cache.block_heights[idx] {
+            let est_rect = Rect::from_min_size(
+                Pos2::new(ui.cursor().left(), start_y),
+                egui::vec2(content_max_w, known_h),
+            );
+            if !clip_rect.intersects(est_rect) {
+                ui.allocate_exact_size(egui::vec2(content_max_w, known_h), egui::Sense::hover());
+                continue;
+            }
+        }
+        render_single_markdown_block(ui, block, idx, base_dir.as_deref());
+        let measured_h = (ui.cursor().top() - start_y).max(1.0);
+        cache.block_heights[idx] = Some(measured_h);
+    }
 }
 
 #[allow(dead_code)]
@@ -2492,6 +2947,64 @@ mod tests {
             .find(|n| n.name == "sub")
             .expect("sub dir should exist");
         assert!(!sub_node.collapsed);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn large_files_use_virtualized_preview_cached_markdown_and_async_load() {
+        let ranges = super::compute_line_ranges("first\r\nsecond\n\nlast");
+        assert_eq!(ranges.len(), 4);
+        assert_eq!(&"first\r\nsecond\n\nlast"[ranges[0].0..ranges[0].1], "first");
+        assert_eq!(&"first\r\nsecond\n\nlast"[ranges[1].0..ranges[1].1], "second");
+        assert_eq!(&"first\r\nsecond\n\nlast"[ranges[2].0..ranges[2].1], "");
+        assert_eq!(&"first\r\nsecond\n\nlast"[ranges[3].0..ranges[3].1], "last");
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("fun-copilot-cli-large-{unique}"));
+        std::fs::create_dir_all(&root).expect("temp dir should exist");
+
+        // 1. Moderately large text file (> 64 KiB, < 512 KiB): fast preview on, still toggleable to edit
+        let medium_file = root.join("medium.log");
+        let medium_body = "2026-12-04 INFO sample log line for virtualized preview\n".repeat(1600);
+        std::fs::write(&medium_file, &medium_body).expect("medium file write");
+        let medium_doc = load_document(&medium_file, &root, &HashMap::new()).expect("load medium");
+        assert!(medium_doc.fast_text_preview);
+        assert!(medium_doc.can_edit_text);
+        assert_eq!(medium_doc.line_count(), 1600);
+        assert_eq!(
+            medium_doc.line_str(0),
+            "2026-12-04 INFO sample log line for virtualized preview"
+        );
+
+        // 2. Huge file (> 512 KiB): async load via ProjectFilesCache, read-only locked, no saved_content clone
+        let huge_file = root.join("huge.md");
+        let huge_body = "# Heading\n\nParagraph text for large markdown file performance.\n\n"
+            .repeat(10_500);
+        std::fs::write(&huge_file, &huge_body).expect("huge file write");
+        let mut cache = super::ProjectFilesCache::load(&root);
+        cache.open_file(&huge_file);
+        assert!(cache.is_loading());
+        assert!(matches!(
+            cache.active_doc_mut().unwrap().kind,
+            super::DocumentKind::Loading
+        ));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while cache.is_loading() && std::time::Instant::now() < deadline {
+            cache.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!cache.is_loading());
+        let huge_doc = cache.active_doc_mut().expect("huge doc should be active");
+        assert!(matches!(huge_doc.kind, super::DocumentKind::Markdown));
+        assert!(huge_doc.fast_text_preview);
+        assert!(!huge_doc.can_edit_text);
+        assert!(huge_doc.saved_content.is_empty());
+        assert!(huge_doc.markdown_cache.as_ref().unwrap().block_count() >= 21_000);
 
         let _ = std::fs::remove_dir_all(&root);
     }

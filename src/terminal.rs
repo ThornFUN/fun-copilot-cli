@@ -263,6 +263,18 @@ impl TerminalSession {
         (screen.mouse_protocol_mode(), screen.mouse_protocol_encoding())
     }
 
+    pub fn bracketed_paste(&self) -> bool {
+        self.parser.screen().bracketed_paste()
+    }
+
+    pub fn send_paste(&mut self, text: &str) -> Result<(), String> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let bytes = encode_paste_bytes(text, self.bracketed_paste());
+        self.send(&bytes)
+    }
+
     pub fn plain_contents(&self) -> String {
         self.parser.screen().contents()
     }
@@ -336,6 +348,18 @@ pub fn build_copilot_launch_command(mode: SessionMode, initial_prompt: Option<&s
         }
     }
     parts.join(" ")
+}
+
+pub fn encode_paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    if !bracketed {
+        return text.as_bytes().to_vec();
+    }
+    let sanitized = text.replace("\x1b[201~", "");
+    let mut out = Vec::with_capacity(sanitized.len() + 12);
+    out.extend_from_slice(b"\x1b[200~");
+    out.extend_from_slice(sanitized.as_bytes());
+    out.extend_from_slice(b"\x1b[201~");
+    out
 }
 
 pub fn terminal_key_bytes(key: egui::Key, modifiers: egui::Modifiers) -> Option<Vec<u8>> {

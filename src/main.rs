@@ -15,7 +15,8 @@ fn main() -> eframe::Result {
             .with_min_inner_size([960.0, 620.0])
             .with_fullsize_content_view(true)
             .with_title_shown(false)
-            .with_titlebar_shown(true),
+            .with_titlebar_shown(true)
+            .with_drag_and_drop(true),
         ..Default::default()
     };
 

@@ -42,7 +42,7 @@ pub fn render_git_toolbar_controls(
                     uncommitted_count > 0,
                 ) {
                     cache.view_tab = GitViewTab::Changes;
-                    cache.refresh_local_changes();
+                    cache.start_refresh_local_changes();
                 }
                 if git_subtab_button(ui, "Log", cache.view_tab == GitViewTab::Log, false) {
                     cache.view_tab = GitViewTab::Log;
@@ -102,7 +102,7 @@ pub fn render_git_toolbar_controls(
                 }
             });
         if ref_changed {
-            cache.refresh_commits();
+            cache.start_refresh_commits();
         }
 
         ui.add_space(6.0);
@@ -126,7 +126,7 @@ pub fn render_git_toolbar_controls(
                             ),
                     );
                     if resp.changed() {
-                        cache.apply_search_filter();
+                        cache.apply_search_filter_async();
                     }
                 });
             });
@@ -144,7 +144,15 @@ pub fn render_git_toolbar_controls(
 
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         if theme::toolbar_icon_button(ui, Icon::Refresh, "刷新 Git 状态与历史") {
-            cache.reload(project_dir);
+            cache.start_reload(project_dir);
+        }
+        if cache.is_loading() {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("加载中...")
+                    .size(11.0)
+                    .color(theme::blue()),
+            );
         }
         if let Some(repo) = &cache.repository {
             ui.add_space(6.0);
@@ -227,6 +235,17 @@ pub fn render_git_view(
                             .color(theme::text_muted()),
                     );
                 });
+            return;
+        }
+
+        if cache.repository.is_none() && cache.loading_repo {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    RichText::new("正在加载 Git 仓库...")
+                        .size(13.0)
+                        .color(theme::text_muted()),
+                );
+            });
             return;
         }
 
@@ -349,7 +368,7 @@ fn render_ref_tree_pane(ui: &mut Ui, cache: &mut ProjectGitCache, height: f32) {
     }
     if let Some(new_ref) = clicked_ref {
         cache.selected_ref = new_ref;
-        cache.refresh_commits();
+        cache.start_refresh_commits();
     }
 }
 
@@ -413,6 +432,9 @@ fn ref_row(
 ) -> egui::Response {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
     let bg = if selected {
         theme::accent_bg()
     } else if response.hovered() {
@@ -527,6 +549,17 @@ fn render_commit_history_pane(ui: &mut Ui, cache: &mut ProjectGitCache, height: 
                     ui.add_space(4.0);
                 }
 
+                if cache.loading_commits && cache.commits.is_empty() {
+                    ui.add_space(24.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("正在加载提交记录...")
+                                .size(12.5)
+                                .color(theme::text_muted()),
+                        );
+                    });
+                }
+
                 for (index, commit) in cache.commits.iter().enumerate() {
                     let selected = cache.selected_commit.as_deref() == Some(commit.hash.as_str());
                     let is_merge = commit.parents.len() > 1;
@@ -534,6 +567,10 @@ fn render_commit_history_pane(ui: &mut Ui, cache: &mut ProjectGitCache, height: 
                     let row_h = 46.0;
                     let (rect, response) =
                         ui.allocate_exact_size(vec2(width, row_h), Sense::click());
+
+                    if !ui.is_rect_visible(rect) {
+                        continue;
+                    }
 
                     let bg = if selected {
                         theme::accent_bg()
@@ -618,17 +655,22 @@ fn render_commit_history_pane(ui: &mut Ui, cache: &mut ProjectGitCache, height: 
 
     if jump_to_changes {
         cache.view_tab = GitViewTab::Changes;
-        cache.refresh_local_changes();
+        cache.start_refresh_local_changes();
     } else if let Some(hash) = clicked_hash {
-        cache.select_commit(&hash);
+        cache.start_select_commit(&hash);
     }
 }
 
 fn render_commit_detail_pane(ui: &mut Ui, cache: &mut ProjectGitCache, total_h: f32) {
     let Some(detail) = cache.detail.as_ref() else {
+        let msg = if cache.loading_detail || cache.loading_commits {
+            "正在加载提交详情..."
+        } else {
+            "选择一条提交查看变更文件与详情"
+        };
         ui.centered_and_justified(|ui| {
             ui.label(
-                RichText::new("选择一条提交查看变更文件与详情")
+                RichText::new(msg)
                     .size(13.0)
                     .color(theme::text_muted()),
             );
@@ -865,9 +907,9 @@ fn render_commit_detail_pane(ui: &mut Ui, cache: &mut ProjectGitCache, total_h: 
         cache.collapsed_file_dirs.insert(dir);
     }
     if let Some(file) = double_clicked_file {
-        cache.open_diff_modal(&file, true);
+        cache.start_open_diff_modal(&file, true);
     } else if let Some(file) = clicked_file {
-        cache.select_file(&file);
+        cache.start_select_file(&file);
     }
 }
 
@@ -1196,9 +1238,9 @@ fn render_diff_modal(ctx: &egui::Context, cache: &mut ProjectGitCache) {
         cache.diff_modal = None;
     } else if let Some((path, full_ctx)) = switch_file {
         if modal_is_wt {
-            cache.open_local_diff_modal(&path, full_ctx);
+            cache.start_open_local_diff_modal(&path, full_ctx);
         } else {
-            cache.open_diff_modal(&path, full_ctx);
+            cache.start_open_diff_modal(&path, full_ctx);
         }
     }
 }
@@ -1778,10 +1820,15 @@ fn render_local_changes_view(
                     .show(ui, |ui| {
                         Frame::new().inner_margin(Margin::same(10)).show(ui, |ui| {
                             if cache.local_changes.total_count() == 0 {
+                                let msg = if cache.loading_local_changes {
+                                    "正在扫描本地变动..."
+                                } else {
+                                    "工作区干净，暂无未提交的文件变动"
+                                };
                                 ui.add_space(24.0);
                                 ui.vertical_centered(|ui| {
                                     ui.label(
-                                        RichText::new("工作区干净，暂无未提交的文件变动")
+                                        RichText::new(msg)
                                             .size(13.0)
                                             .color(theme::text_muted()),
                                     );
@@ -1996,12 +2043,17 @@ fn render_local_changes_view(
                         "git-local-diff-center-splitter",
                     );
                 } else {
+                    let msg = if cache.loading_local_diff || cache.loading_local_changes {
+                        "正在加载对比..."
+                    } else {
+                        "在左侧选择未提交的文件查看左右文本对比"
+                    };
                     ui.allocate_ui_with_layout(
                         vec2(right_w, total_h),
                         Layout::centered_and_justified(egui::Direction::TopDown),
                         |ui| {
                             ui.label(
-                                RichText::new("在左侧选择未提交的文件查看左右文本对比")
+                                RichText::new(msg)
                                     .size(13.0)
                                     .color(theme::text_muted()),
                             );
@@ -2020,21 +2072,21 @@ fn render_local_changes_view(
         cache.collapsed_local_dirs.insert(dir);
     }
     if let Some((path, full_ctx)) = open_fullscreen {
-        cache.open_local_diff_modal(&path, full_ctx);
+        cache.start_open_local_diff_modal(&path, full_ctx);
     } else if let Some((path, full_ctx)) = toggle_full_ctx {
-        cache.select_local_file(&path, full_ctx);
+        cache.start_select_local_file(&path, full_ctx);
     } else if let Some(file) = double_clicked_file {
         let full_ctx = cache
             .local_diff_preview
             .as_ref()
             .is_none_or(|d| d.full_context);
-        cache.open_local_diff_modal(&file, full_ctx);
+        cache.start_open_local_diff_modal(&file, full_ctx);
     } else if let Some(file) = clicked_file {
         let full_ctx = cache
             .local_diff_preview
             .as_ref()
             .is_none_or(|d| d.full_context);
-        cache.select_local_file(&file, full_ctx);
+        cache.start_select_local_file(&file, full_ctx);
     }
 
     layout_changed
