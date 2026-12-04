@@ -179,6 +179,14 @@ impl PanelLayout {
     }
 }
 
+pub const DEFAULT_TERMINAL_FONT_SIZE: f32 = 13.5;
+pub const MIN_TERMINAL_FONT_SIZE: f32 = 10.0;
+pub const MAX_TERMINAL_FONT_SIZE: f32 = 24.0;
+
+fn default_terminal_font_size() -> f32 {
+    DEFAULT_TERMINAL_FONT_SIZE
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct WorkspaceState {
     pub projects: Vec<Project>,
@@ -189,6 +197,8 @@ pub struct WorkspaceState {
     pub layout: PanelLayout,
     #[serde(default)]
     pub theme: ThemeMode,
+    #[serde(default = "default_terminal_font_size")]
+    pub terminal_font_size: f32,
 }
 
 impl WorkspaceState {
@@ -204,6 +214,7 @@ impl WorkspaceState {
             active_view: ActiveView::Terminal,
             layout: PanelLayout::default(),
             theme: ThemeMode::default(),
+            terminal_font_size: DEFAULT_TERMINAL_FONT_SIZE,
         }
     }
 
@@ -316,6 +327,9 @@ impl WorkspaceStore {
             }
         }
         state.layout.clamp();
+        state.terminal_font_size = state
+            .terminal_font_size
+            .clamp(MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE);
         state
     }
 
@@ -494,5 +508,30 @@ mod tests {
         proj.remove_session(0).expect("T1 removed");
         assert_eq!(proj.active_session, 1);
         assert_eq!(proj.sessions[proj.active_session].title, "T3");
+    }
+
+    #[test]
+    fn defaults_and_clamps_terminal_font_size() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("fun-copilot-cli-font-{unique}.json"));
+        let store = WorkspaceStore { path: path.clone() };
+
+        let mut state = WorkspaceState::default_with_dir(PathBuf::from("/tmp/p0"));
+        assert!((state.terminal_font_size - super::DEFAULT_TERMINAL_FONT_SIZE).abs() < 0.01);
+
+        state.terminal_font_size = 99.0;
+        store.save(&state).expect("save should work");
+        let loaded = store.load(PathBuf::from("/tmp/p0"));
+        assert_eq!(loaded.terminal_font_size, super::MAX_TERMINAL_FONT_SIZE);
+
+        state.terminal_font_size = 2.0;
+        store.save(&state).expect("save should work");
+        let loaded = store.load(PathBuf::from("/tmp/p0"));
+        assert_eq!(loaded.terminal_font_size, super::MIN_TERMINAL_FONT_SIZE);
+
+        let _ = std::fs::remove_file(path);
     }
 }

@@ -1,3 +1,4 @@
+pub mod composer;
 pub mod files_view;
 pub mod git_view;
 pub mod modals;

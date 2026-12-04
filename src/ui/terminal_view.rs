@@ -1,13 +1,16 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use egui::{
     Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, ScrollArea, Sense,
     Stroke, TextFormat, Ui, text::LayoutJob, vec2,
 };
 
-use crate::model::Session;
+use crate::model::{
+    DEFAULT_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE, MIN_TERMINAL_FONT_SIZE, Session,
+};
 use crate::terminal;
 use crate::theme::{self, Icon};
+use crate::ui::composer::{self, ComposerState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TerminalSelection {
@@ -38,6 +41,47 @@ pub enum TerminalAction {
     SendInterrupt,
     SendClear,
     CreateNewSession,
+    OpenFileAt {
+        path: PathBuf,
+        line: Option<usize>,
+    },
+    FontSizeChanged,
+}
+
+#[derive(Clone, Debug, Default)]
+struct TerminalSearchState {
+    open: bool,
+    query: String,
+    current_idx: usize,
+    focus_requested: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TerminalLink {
+    Url {
+        url: String,
+        start_col: u16,
+        end_col: u16,
+    },
+    File {
+        path: PathBuf,
+        line: Option<usize>,
+        start_col: u16,
+        end_col: u16,
+    },
+}
+
+impl TerminalLink {
+    fn col_range(&self) -> (u16, u16) {
+        match self {
+            Self::Url {
+                start_col, end_col, ..
+            }
+            | Self::File {
+                start_col, end_col, ..
+            } => (*start_col, *end_col),
+        }
+    }
 }
 
 fn terminal_foreground_color(style: terminal::TerminalCellStyle) -> Color32 {
@@ -179,6 +223,7 @@ fn paint_terminal_row(
     ui: &mut Ui,
     term: &terminal::TerminalSession,
     row: u16,
+    visual_row: u16,
     pty_cols: u16,
     origin: egui::Pos2,
     char_width: f32,
@@ -186,8 +231,8 @@ fn paint_terminal_row(
     font: &FontId,
 ) {
     let painter = ui.painter().clone();
-    let y = origin.y + f32::from(row) * row_height;
-    let y_next = origin.y + f32::from(row + 1) * row_height;
+    let y = origin.y + f32::from(visual_row) * row_height;
+    let y_next = origin.y + f32::from(visual_row + 1) * row_height;
 
     // Pass 1: paint merged cell background rectangles on the exact terminal grid.
     let mut bg_run: Option<(u16, u16, Color32)> = None;
@@ -417,6 +462,7 @@ pub fn render_terminal_toolbar_controls(
     action
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_terminal_view(
     ui: &mut Ui,
     project_dir: Option<&Path>,
@@ -425,10 +471,11 @@ pub fn render_terminal_view(
     terminal_focused: &mut bool,
     modal_open: bool,
     session_salt: (usize, usize),
+    font_size: &mut f32,
 ) -> Option<TerminalAction> {
     let mut action = None;
 
-    let (Some(_project_dir), Some(session)) = (project_dir, session) else {
+    let (Some(project_dir), Some(session)) = (project_dir, session) else {
         ui.centered_and_justified(|ui| {
             ui.vertical_centered(|ui| {
                 ui.label(
@@ -452,11 +499,24 @@ pub fn render_terminal_view(
         return action;
     };
 
+    let composer_id = ui.scope_id().with(("terminal-composer", session_salt));
+    let mut composer_state = ui
+        .ctx()
+        .data(|d| d.get_temp::<ComposerState>(composer_id))
+        .unwrap_or_default();
+    let composer_input_id = ui.scope_id().with(("terminal-composer-input", session_salt));
+    let composer_has_focus = ui.ctx().memory(|m| m.has_focus(composer_input_id));
+    if composer_has_focus {
+        *terminal_focused = false;
+    }
+
     ui.vertical(|ui| {
-        // Pure full-height terminal output canvas (no second header bar, no bottom bar)
+        // Upper PTY terminal output canvas + lower collapsible Doubao-style multimodal composer
         ui.spacing_mut().item_spacing.y = 0.0;
-        let body_height = ui.available_height().max(120.0);
-        let inner_height = (body_height - 20.0).max(80.0);
+        let body_height = ui.available_height().max(180.0);
+        let composer_h = composer_state.desired_height().min((body_height * 0.45).max(110.0));
+        let term_outer_h = (body_height - composer_h).max(100.0);
+        let inner_height = (term_outer_h - 20.0).max(80.0);
 
         Frame::new()
             .fill(theme::bg_terminal())
@@ -479,9 +539,54 @@ pub fn render_terminal_view(
                     return;
                 };
 
-                let font = FontId::monospace(13.0);
-                let char_width = ui.fonts_mut(|f| f.glyph_width(&font, 'M')).max(7.5);
-                let row_height = ui.fonts_mut(|f| f.row_height(&font)).max(17.0);
+                let clamped_size = font_size.clamp(MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE);
+                *font_size = clamped_size;
+                let font = FontId::monospace(clamped_size);
+                let char_width = ui.fonts_mut(|f| f.glyph_width(&font, 'M')).max(6.0);
+                let row_height = ui.fonts_mut(|f| f.row_height(&font)).max(14.0);
+
+                let search_id = ui.scope_id().with(("terminal-search", session_salt));
+                let mut search_state = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<TerminalSearchState>(search_id))
+                    .unwrap_or_default();
+
+                // Terminal-level shortcuts: ⌘F (search), ⌘+/⌘=/⌘-/⌘0 (font zoom)
+                if !modal_open {
+                    ui.ctx().input_mut(|i| {
+                        if i.consume_shortcut(&egui::KeyboardShortcut::new(
+                            egui::Modifiers::COMMAND,
+                            egui::Key::F,
+                        )) {
+                            search_state.open = true;
+                            search_state.focus_requested = true;
+                        }
+                        if i.consume_shortcut(&egui::KeyboardShortcut::new(
+                            egui::Modifiers::COMMAND,
+                            egui::Key::Plus,
+                        )) || i.consume_shortcut(&egui::KeyboardShortcut::new(
+                            egui::Modifiers::COMMAND,
+                            egui::Key::Equals,
+                        )) {
+                            *font_size = (*font_size + 1.0).clamp(MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE);
+                            action = Some(TerminalAction::FontSizeChanged);
+                        }
+                        if i.consume_shortcut(&egui::KeyboardShortcut::new(
+                            egui::Modifiers::COMMAND,
+                            egui::Key::Minus,
+                        )) {
+                            *font_size = (*font_size - 1.0).clamp(MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE);
+                            action = Some(TerminalAction::FontSizeChanged);
+                        }
+                        if i.consume_shortcut(&egui::KeyboardShortcut::new(
+                            egui::Modifiers::COMMAND,
+                            egui::Key::Num0,
+                        )) {
+                            *font_size = DEFAULT_TERMINAL_FONT_SIZE;
+                            action = Some(TerminalAction::FontSizeChanged);
+                        }
+                    });
+                }
 
                 let area_rect = ui.available_rect_before_wrap();
                 let canvas_id = ui.scope_id().with(("terminal-canvas", session_salt));
@@ -500,7 +605,8 @@ pub fn render_terminal_view(
 
                 let canvas_has_focus = ui.memory(|m| m.focused() == Some(canvas_id));
                 let other_wants_kb = ui.ctx().egui_wants_keyboard_input() && !canvas_has_focus;
-                let terminal_active = *terminal_focused && !modal_open && !other_wants_kb;
+                let terminal_active =
+                    *terminal_focused && !modal_open && !other_wants_kb && !search_state.open;
 
                 if terminal_active {
                     ui.memory_mut(|m| {
@@ -531,7 +637,12 @@ pub fn render_terminal_view(
                 let mut drag_state = ui.ctx().data(|d| d.get_temp::<SelectionDragState>(drag_id));
 
                 if terminal_active {
-                    handle_terminal_input(ui.ctx(), term, &mut ime_preedit, &mut selection);
+                    if let Some(img_path) =
+                        handle_terminal_input(ui.ctx(), term, &mut ime_preedit, &mut selection)
+                    {
+                        composer_state.add_path(ui.ctx(), img_path, true);
+                        *terminal_focused = false;
+                    }
                 } else if !ime_preedit.is_empty() {
                     ime_preedit.clear();
                 }
@@ -553,12 +664,48 @@ pub fn render_terminal_view(
                     .auto_shrink([false, false])
                     .show_viewport(ui, |ui, viewport| {
                         let cols = ((viewport.width() / char_width).floor() as u16).clamp(30, 300);
-                        let rows = ((viewport.height() / row_height).floor() as u16).clamp(8, 120);
-                        let _ = term.resize(cols, rows);
+                        let visible_rows =
+                            ((viewport.height() / row_height).floor() as u16).clamp(8, 120);
+                        let hide_tui_prompt =
+                            !composer_state.collapsed && term.scrollback_offset() == 0;
+                        let extra_rows = if hide_tui_prompt {
+                            composer_state.hidden_tui_rows.min(8)
+                        } else {
+                            0
+                        };
+                        let _ = term.resize(cols, visible_rows.saturating_add(extra_rows));
                         let cursor = term.cursor_position();
                         let pty_cols = term.cols();
                         let pty_rows = term.rows() as usize;
-                        let total_rows = pty_rows;
+
+                        let hidden_range = if hide_tui_prompt {
+                            let all_lines: Vec<String> = (0..pty_rows)
+                                .map(|r| term.row_text(r as u16))
+                                .collect();
+                            if let Some(range) = detect_tui_prompt_box(&all_lines) {
+                                composer_state.hidden_tui_rows =
+                                    range.len().min(8) as u16;
+                                Some(range)
+                            } else {
+                                if all_lines.iter().any(|l| !l.trim().is_empty()) {
+                                    composer_state.hidden_tui_rows = 0;
+                                }
+                                None
+                            }
+                        } else {
+                            None
+                        };
+
+                        let visible_pty_rows: Vec<usize> = if let Some(ref range) = hidden_range {
+                            (0..pty_rows)
+                                .filter(|r| !range.contains(r))
+                                .take(visible_rows as usize)
+                                .collect()
+                        } else {
+                            (0..pty_rows.min(visible_rows as usize)).collect()
+                        };
+
+                        let total_rows = visible_pty_rows.len().max(1);
                         let (grid_rect, _) = ui.allocate_exact_size(
                             vec2(viewport.width(), total_rows as f32 * row_height),
                             Sense::hover(),
@@ -671,19 +818,103 @@ pub fn render_terminal_view(
                             }
                         }
 
-                        // Paint each PTY row on the exact fixed character cell grid
+                        // Paint each visible PTY row on the exact fixed character cell grid
                         // so wide CJK glyphs, bold runs, and right-edge TUI scrollbars stay aligned.
-                        for r in 0..pty_rows {
+                        for (visual_row, &pty_row) in visible_pty_rows.iter().enumerate() {
                             paint_terminal_row(
                                 ui,
                                 term,
-                                r as u16,
+                                pty_row as u16,
+                                visual_row as u16,
                                 pty_cols,
                                 origin,
                                 char_width,
                                 row_height,
                                 &font,
                             );
+                        }
+
+                        // Paint terminal search match highlights when ⌘F is open
+                        if search_state.open && !search_state.query.trim().is_empty() {
+                            let matches = term.search_visible_matches(&search_state.query);
+                            if !matches.is_empty() && search_state.current_idx >= matches.len() {
+                                search_state.current_idx = 0;
+                            }
+                            for (idx, &(row, c0, c1)) in matches.iter().enumerate() {
+                                let x0 = origin.x + f32::from(c0) * char_width;
+                                let x1 = origin.x + f32::from(c1) * char_width;
+                                let y0 = origin.y + f32::from(row) * row_height;
+                                let rect = egui::Rect::from_min_max(
+                                    egui::pos2(x0, y0),
+                                    egui::pos2(x1.max(x0 + char_width), y0 + row_height),
+                                );
+                                let fill = if idx == search_state.current_idx {
+                                    theme::orange().gamma_multiply(0.55)
+                                } else {
+                                    theme::orange().gamma_multiply(0.24)
+                                };
+                                painter.rect_filled(rect, 2.0, fill);
+                                if idx == search_state.current_idx {
+                                    painter.rect_stroke(
+                                        rect,
+                                        2.0,
+                                        Stroke::new(1.0, theme::orange()),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                            }
+                        }
+
+                        // ⌘+Hover / ⌘+Click URL and local file-path detection
+                        if !modal_open {
+                            let (cmd_down, hover_pos, primary_clicked) = ui.ctx().input(|i| {
+                                (
+                                    i.modifiers.command,
+                                    i.pointer.hover_pos(),
+                                    i.pointer.primary_clicked(),
+                                )
+                            });
+                            if cmd_down
+                                && let Some(pos) = hover_pos.filter(|p| area_rect.contains(*p))
+                            {
+                                let (row, col) = pos_to_cell_0based(
+                                    origin,
+                                    pos,
+                                    char_width,
+                                    row_height,
+                                    pty_cols,
+                                    total_rows as u16,
+                                );
+                                let row_str = term.row_text(row);
+                                if let Some(link) = detect_link_at_col(&row_str, col, project_dir) {
+                                    let (start_col, end_col) = link.col_range();
+                                    let x0 = origin.x + f32::from(start_col) * char_width;
+                                    let x1 = origin.x + f32::from(end_col) * char_width;
+                                    let ul_y = origin.y + f32::from(row + 1) * row_height - 1.5;
+                                    painter.hline(
+                                        x0..=x1,
+                                        ul_y,
+                                        Stroke::new(1.5, theme::accent()),
+                                    );
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    if primary_clicked {
+                                        suppress_tui_mouse = true;
+                                        selection = None;
+                                        drag_state = None;
+                                        match link {
+                                            TerminalLink::Url { url, .. } => {
+                                                open_url_in_browser(&url);
+                                            }
+                                            TerminalLink::File { path, line, .. } => {
+                                                action = Some(TerminalAction::OpenFileAt {
+                                                    path,
+                                                    line,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
 
                         // Paint text selection highlight overlay
@@ -711,9 +942,13 @@ pub fn render_terminal_view(
                             }
                         }
 
-                        if let Some((row, col)) = cursor {
+                        if let Some((row, col)) = cursor
+                            && let Some(visual_row) = visible_pty_rows
+                                .iter()
+                                .position(|&pty_row| pty_row == row as usize)
+                        {
                             let cx = origin.x + f32::from(col) * char_width;
-                            let cy = origin.y + f32::from(row) * row_height;
+                            let cy = origin.y + visual_row as f32 * row_height;
                             let cursor_rect = egui::Rect::from_min_size(
                                 egui::pos2(cx, cy),
                                 vec2(char_width, row_height),
@@ -760,6 +995,162 @@ pub fn render_terminal_view(
                         }
                     });
 
+                // Floating ⌘F terminal search bar (top-right inside terminal canvas)
+                if search_state.open && !modal_open {
+                    let bar_w = 340.0f32.min(area_rect.width() - 16.0);
+                    let bar_h = 34.0;
+                    let bar_rect = egui::Rect::from_min_size(
+                        egui::pos2(area_rect.max.x - bar_w - 8.0, area_rect.min.y + 6.0),
+                        vec2(bar_w, bar_h),
+                    );
+                    let mut close_search = false;
+                    let mut go_prev = false;
+                    let mut go_next = false;
+
+                    egui::Area::new(ui.scope_id().with(("terminal-search-bar", session_salt)))
+                        .fixed_pos(bar_rect.min)
+                        .order(egui::Order::Foreground)
+                        .show(ui.ctx(), |ui| {
+                            Frame::new()
+                                .fill(theme::bg_elevated())
+                                .stroke(Stroke::new(1.0, theme::border_strong()))
+                                .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+                                .inner_margin(Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        let input_resp = ui.add(
+                                            egui::TextEdit::singleline(&mut search_state.query)
+                                                .hint_text("终端搜索...")
+                                                .desired_width(160.0),
+                                        );
+                                        if search_state.focus_requested {
+                                            input_resp.request_focus();
+                                            search_state.focus_requested = false;
+                                        }
+                                        if input_resp.changed() {
+                                            search_state.current_idx = 0;
+                                        }
+
+                                        let matches =
+                                            term.search_visible_matches(&search_state.query);
+                                        let count_text = if search_state.query.trim().is_empty() {
+                                            String::new()
+                                        } else if matches.is_empty() {
+                                            "0/0".to_string()
+                                        } else {
+                                            format!(
+                                                "{}/{}",
+                                                search_state.current_idx.min(matches.len() - 1) + 1,
+                                                matches.len()
+                                            )
+                                        };
+                                        if !count_text.is_empty() {
+                                            ui.label(
+                                                RichText::new(count_text)
+                                                    .size(11.0)
+                                                    .monospace()
+                                                    .color(theme::text_muted()),
+                                            );
+                                        }
+
+                                        if ui
+                                            .small_button("↑")
+                                            .on_hover_text("上一处 (Shift+Enter)")
+                                            .clicked()
+                                        {
+                                            go_prev = true;
+                                        }
+                                        if ui
+                                            .small_button("↓")
+                                            .on_hover_text("下一处 (Enter)")
+                                            .clicked()
+                                        {
+                                            go_next = true;
+                                        }
+                                        if ui
+                                            .small_button("×")
+                                            .on_hover_text("关闭 (Esc)")
+                                            .clicked()
+                                        {
+                                            close_search = true;
+                                        }
+
+                                        if input_resp.has_focus() {
+                                            ui.ctx().input(|i| {
+                                                if i.key_pressed(egui::Key::Escape) {
+                                                    close_search = true;
+                                                } else if i.key_pressed(egui::Key::Enter) {
+                                                    if i.modifiers.shift {
+                                                        go_prev = true;
+                                                    } else {
+                                                        go_next = true;
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    });
+                                });
+                        });
+
+                    if go_prev || go_next {
+                        let matches = term.search_visible_matches(&search_state.query);
+                        if go_prev {
+                            if !matches.is_empty() && search_state.current_idx > 0 {
+                                search_state.current_idx -= 1;
+                            } else if term.scroll_to_next_match(&search_state.query, true) {
+                                let new_matches = term.search_visible_matches(&search_state.query);
+                                search_state.current_idx = new_matches.len().saturating_sub(1);
+                            } else if !matches.is_empty() {
+                                search_state.current_idx = matches.len() - 1;
+                            }
+                        } else if go_next {
+                            if !matches.is_empty() && search_state.current_idx + 1 < matches.len() {
+                                search_state.current_idx += 1;
+                            } else if term.scroll_to_next_match(&search_state.query, false)
+                                || !matches.is_empty()
+                            {
+                                search_state.current_idx = 0;
+                            }
+                        }
+                    }
+
+                    if close_search {
+                        search_state.open = false;
+                        *terminal_focused = true;
+                        ui.memory_mut(|m| m.request_focus(canvas_id));
+                    }
+                    suppress_tui_mouse = true;
+                }
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(search_id, search_state));
+
+                // Floating "回到底部" pill when viewing scrollback history
+                let sb_offset = term.scrollback_offset();
+                if sb_offset > 0 && !modal_open {
+                    let pill_pos = egui::pos2(area_rect.max.x - 156.0, area_rect.max.y - 36.0);
+                    egui::Area::new(ui.scope_id().with(("terminal-scroll-bottom", session_salt)))
+                        .fixed_pos(pill_pos)
+                        .order(egui::Order::Foreground)
+                        .show(ui.ctx(), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!("↓ 回到底部 (+{sb_offset})"))
+                                            .size(11.5)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(theme::accent())
+                                    .corner_radius(CornerRadius::same(14)),
+                                )
+                                .clicked()
+                            {
+                                term.reset_scrollback();
+                                suppress_tui_mouse = true;
+                            }
+                        });
+                }
+
                 // Auto-copy selected text to clipboard upon completing selection
                 let toast_id = ui.scope_id().with(("terminal-copied-toast", session_salt));
                 let now = ui.ctx().input(|i| i.time);
@@ -800,34 +1191,26 @@ pub fn render_terminal_view(
                     }
                 }
 
-                // Right-click pastes clipboard text or screenshot image directly into the terminal (no floating context menu)
+                // Right-click pastes clipboard text into terminal or screenshot image into composer preview
                 if !modal_open && response.secondary_clicked() {
-                    *terminal_focused = true;
-                    ui.memory_mut(|m| m.request_focus(canvas_id));
                     suppress_tui_mouse = true;
-                    paste_clipboard_into_terminal(term, &mut selection);
+                    if let Some(img_path) = paste_clipboard_into_terminal(term, &mut selection) {
+                        composer_state.add_path(ui.ctx(), img_path, true);
+                        *terminal_focused = false;
+                    } else {
+                        *terminal_focused = true;
+                        ui.memory_mut(|m| m.request_focus(canvas_id));
+                    }
                 }
 
-                // Drag-and-drop files onto the terminal inserts their paths into the input
+                // Drag-and-drop files onto terminal adds thumbnails/chips into the composer preview strip
                 if !modal_open {
                     let dropped_files = ui.ctx().input(|i| i.raw.dropped_files.clone());
                     if !dropped_files.is_empty() {
-                        let paths: Vec<std::path::PathBuf> = dropped_files
-                            .into_iter()
-                            .map(|f| f.path().to_path_buf())
-                            .collect();
-                        let payload = format_dropped_file_paths(&paths);
-                        if !payload.is_empty() {
-                            *terminal_focused = true;
-                            ui.memory_mut(|m| m.request_focus(canvas_id));
-                            if let Some(sel) = selection.take()
-                                && let Some(bytes) =
-                                    term.selection_delete_bytes(sel.anchor, sel.head)
-                            {
-                                let _ = term.send(&bytes);
-                            }
-                            let _ = term.send_paste(&payload);
+                        for f in dropped_files {
+                            composer_state.add_path(ui.ctx(), f.path().to_path_buf(), false);
                         }
+                        *terminal_focused = false;
                     }
 
                     let hovering_files = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
@@ -846,7 +1229,7 @@ pub fn render_terminal_view(
                             egui::StrokeKind::Inside,
                         );
                         let hint_galley = painter.layout_no_wrap(
-                            "松开鼠标以插入文件路径".to_string(),
+                            "松开鼠标以加入底部输入栏预览".to_string(),
                             egui::FontId::proportional(13.0),
                             theme::text_primary(),
                         );
@@ -903,7 +1286,37 @@ pub fn render_terminal_view(
                     });
                 }
             });
+
+        // Bottom Doubao-style multimodal composer
+        ui.painter().hline(
+            ui.available_rect_before_wrap().x_range(),
+            ui.cursor().top(),
+            Stroke::new(1.0, theme::border()),
+        );
+        let composer_out = composer::render_composer(
+            ui,
+            &mut composer_state,
+            session_salt,
+            composer_input_id,
+            modal_open,
+            format_terminal_file_path,
+            read_system_clipboard_text,
+            save_system_clipboard_image_to_temp_png,
+        );
+        if composer_out.has_focus {
+            *terminal_focused = false;
+        }
+        if let Some(payload) = composer_out.submit_payload
+            && let Some(term) = session.terminal.as_mut()
+        {
+            term.reset_scrollback();
+            let _ = term.send_paste(&payload);
+            let _ = term.send(b"\r");
+        }
     });
+
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(composer_id, composer_state));
 
     action
 }
@@ -917,7 +1330,24 @@ fn handle_terminal_mouse(
     row_height: f32,
 ) {
     let (mode, encoding) = term.mouse_protocol();
+    let (events, hover_pos) = ctx.input(|input| (input.events.clone(), input.pointer.hover_pos()));
+
     if mode == vt100::MouseProtocolMode::None {
+        // Normal shell mode: mouse wheel scrolls terminal scrollback history
+        for event in events {
+            if let egui::Event::MouseWheel { delta, .. } = event
+                && hover_pos.is_some_and(|p| area_rect.contains(p))
+            {
+                let lines = (delta.y / 12.0).round() as isize;
+                if lines != 0 {
+                    term.scroll_lines(lines);
+                } else if delta.y > 0.0 {
+                    term.scroll_lines(1);
+                } else if delta.y < 0.0 {
+                    term.scroll_lines(-1);
+                }
+            }
+        }
         return;
     }
 
@@ -942,8 +1372,6 @@ fn handle_terminal_mouse(
         }
         bits
     };
-
-    let (events, hover_pos) = ctx.input(|input| (input.events.clone(), input.pointer.hover_pos()));
 
     for event in events {
         match event {
@@ -997,10 +1425,11 @@ fn handle_terminal_input(
     term: &mut terminal::TerminalSession,
     ime_preedit: &mut String,
     selection: &mut Option<TerminalSelection>,
-) {
+) -> Option<PathBuf> {
     let events = ctx.input(|input| input.events.clone());
     let mut ime_handled_in_frame = false;
     let mut paste_handled_in_frame = false;
+    let mut pasted_image: Option<PathBuf> = None;
 
     for event in events {
         match event {
@@ -1078,7 +1507,9 @@ fn handle_terminal_input(
                         && !modifiers.alt
                         && !paste_handled_in_frame
                     {
-                        paste_clipboard_into_terminal(term, selection);
+                        if let Some(img) = paste_clipboard_into_terminal(term, selection) {
+                            pasted_image = Some(img);
+                        }
                         paste_handled_in_frame = true;
                     }
                     continue;
@@ -1099,6 +1530,7 @@ fn handle_terminal_input(
             _ => {}
         }
     }
+    pasted_image
 }
 
 fn pos_to_cell_0based(
@@ -1145,24 +1577,22 @@ fn select_word_bounds(line: &str, target_col: u16) -> (u16, u16) {
     (cells[start].0 as u16, cells[end].1 as u16)
 }
 
+/// Pastes clipboard text directly into the terminal, or returns `Some(path)` when a clipboard
+/// screenshot image was captured so the caller can preview it in the Doubao-style composer.
 fn paste_clipboard_into_terminal(
     term: &mut terminal::TerminalSession,
     selection: &mut Option<TerminalSelection>,
-) {
-    let payload = if let Some(text) = read_system_clipboard_text().filter(|t| !t.is_empty()) {
-        text
-    } else if let Some(img_path) = save_system_clipboard_image_to_temp_png() {
-        format_terminal_file_path(&img_path)
-    } else {
-        return;
-    };
-
-    if let Some(sel) = selection.take()
-        && let Some(bytes) = term.selection_delete_bytes(sel.anchor, sel.head)
-    {
-        let _ = term.send(&bytes);
+) -> Option<PathBuf> {
+    if let Some(text) = read_system_clipboard_text().filter(|t| !t.is_empty()) {
+        if let Some(sel) = selection.take()
+            && let Some(bytes) = term.selection_delete_bytes(sel.anchor, sel.head)
+        {
+            let _ = term.send(&bytes);
+        }
+        let _ = term.send_paste(&text);
+        return None;
     }
-    let _ = term.send_paste(&payload);
+    save_system_clipboard_image_to_temp_png()
 }
 
 fn format_terminal_file_path(path: &std::path::Path) -> String {
@@ -1177,6 +1607,7 @@ fn format_terminal_file_path(path: &std::path::Path) -> String {
     }
 }
 
+#[cfg(test)]
 fn format_dropped_file_paths(paths: &[std::path::PathBuf]) -> String {
     paths
         .iter()
@@ -1325,9 +1756,300 @@ fn read_system_clipboard_text() -> Option<String> {
     }
 }
 
+pub fn detect_link_at_col(line: &str, col: u16, project_dir: &Path) -> Option<TerminalLink> {
+    // Map each character to its terminal column span (accounting for wide CJK chars)
+    let mut char_cols: Vec<(usize, u16, u16, char)> = Vec::new();
+    let mut cur_col = 0u16;
+    for (byte_idx, ch) in line.char_indices() {
+        let w = if ch.is_ascii() { 1u16 } else { 2u16 };
+        char_cols.push((byte_idx, cur_col, cur_col.saturating_add(w), ch));
+        cur_col = cur_col.saturating_add(w);
+    }
+    let idx = char_cols
+        .iter()
+        .position(|&(_, c0, c1, _)| col >= c0 && col < c1)?;
+    if char_cols[idx].3.is_whitespace() {
+        return None;
+    }
+
+    let is_token_delim = |ch: char| -> bool {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '"' | '\'' | '`' | '<' | '>' | '[' | ']' | '(' | ')' | '{' | '}' | ',' | ';'
+            )
+    };
+
+    let mut start = idx;
+    while start > 0 && !is_token_delim(char_cols[start - 1].3) {
+        start -= 1;
+    }
+    let mut end = idx;
+    while end + 1 < char_cols.len() && !is_token_delim(char_cols[end + 1].3) {
+        end += 1;
+    }
+
+    // Trim trailing sentence punctuation
+    while end > start && matches!(char_cols[end].3, '.' | ':' | '!' | '?') {
+        end -= 1;
+    }
+
+    let start_byte = char_cols[start].0;
+    let end_byte = char_cols[end].0 + char_cols[end].3.len_utf8();
+    let token = &line[start_byte..end_byte];
+    let start_col = char_cols[start].1;
+    let end_col = char_cols[end].2;
+
+    if token.starts_with("https://") || token.starts_with("http://") {
+        return Some(TerminalLink::Url {
+            url: token.to_string(),
+            start_col,
+            end_col,
+        });
+    }
+
+    // Try local file path (supporting path:line and path:line:col)
+    let (raw_path, line_num) = split_path_and_line(token);
+    if raw_path.is_empty() {
+        return None;
+    }
+    let candidate = if Path::new(raw_path).is_absolute() {
+        PathBuf::from(raw_path)
+    } else {
+        project_dir.join(raw_path.trim_start_matches("./"))
+    };
+    if candidate.is_file() {
+        return Some(TerminalLink::File {
+            path: candidate,
+            line: line_num,
+            start_col,
+            end_col,
+        });
+    }
+    None
+}
+
+fn split_path_and_line(token: &str) -> (&str, Option<usize>) {
+    let mut parts = token.rsplitn(3, ':');
+    let last = parts.next().unwrap_or("");
+    let mid = parts.next();
+    let rest = parts.next();
+    if let (Some(mid_s), Some(rest_s)) = (mid, rest)
+        && let (Ok(_col), Ok(line)) = (last.parse::<usize>(), mid_s.parse::<usize>())
+    {
+        return (rest_s, Some(line));
+    }
+    if mid.is_some()
+        && let Ok(line) = last.parse::<usize>()
+    {
+        let prefix = &token[..token.len() - last.len() - 1];
+        if !prefix.is_empty() {
+            return (prefix, Some(line));
+        }
+    }
+    (token, None)
+}
+
+fn is_horizontal_rule_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    let total = trimmed.chars().count();
+    if total < 8 {
+        return false;
+    }
+    let box_bar_chars = trimmed
+        .chars()
+        .filter(|&c| matches!(c, '─' | '━' | '═'))
+        .count();
+    if box_bar_chars >= 12 {
+        return true;
+    }
+    let rule_chars = trimmed
+        .chars()
+        .filter(|&c| {
+            matches!(
+                c,
+                '─' | '━' | '═' | '╭' | '╮' | '╰' | '╯' | '┌' | '┐' | '└' | '┘' | '├' | '┤'
+                    | '┬' | '┴' | '┼' | '-' | '_' | ' '
+            )
+        })
+        .count();
+    rule_chars * 4 >= total * 3
+}
+
+fn is_copilot_footer_line(line: &str) -> bool {
+    line.contains("/ commands")
+        || line.contains("open sidebar")
+        || line.contains("shift+tab")
+        || (line.contains('·') && line.contains("%)"))
+}
+
+fn is_copilot_header_line(line: &str) -> bool {
+    line.contains("Run on:")
+        || line.contains("ctrl+e")
+        || line.contains("change environment")
+        || line.contains("[⎇")
+}
+
+fn is_left_bar_prompt_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    matches!(
+        trimmed.chars().next(),
+        Some('┃' | '│' | '▎' | '▏' | '▌' | '▍' | '❯' | '›')
+    )
+}
+
+fn is_numbered_choice_menu(lines: &[String]) -> bool {
+    let mut has_one = false;
+    let mut has_two = false;
+    for line in lines {
+        let inner = line
+            .trim()
+            .trim_start_matches(['│', '┃', '▎', '▏', '▌', '▍', '❯', '›', ' ']);
+        if inner.starts_with("1.") || inner.starts_with("1)") {
+            has_one = true;
+        }
+        if inner.starts_with("2.") || inner.starts_with("2)") {
+            has_two = true;
+        }
+    }
+    has_one || has_two
+}
+
+/// Detects Copilot CLI / TUI's bottom prompt input box row range (`start..end`)
+/// so ONLY the duplicate input box is hidden when the native Doubao-style composer is expanded,
+/// while keeping the repo header row above it AND the status/model/context footer row below it visible.
+/// Supports both classic bordered (`──── / ❯ / ────`) and modern shaded-bar (`┃`) layouts,
+/// ignores trailing blank rows during resize, and never hides plain shell prompts or numbered menus.
+fn detect_tui_prompt_box(lines: &[String]) -> Option<std::ops::Range<usize>> {
+    let last_non_empty = lines.iter().rposition(|l| !l.trim().is_empty())?;
+    if last_non_empty < 2 {
+        return None;
+    }
+
+    // Pattern 1: Classic horizontal-rule bordered prompt box (`────` / `❯` / `────`)
+    // Returns `top..bottom + 1` so the status/model footer below `bottom` remains visible.
+    let mut bottom_rule = None;
+    for idx in (last_non_empty.saturating_sub(4)..=last_non_empty).rev() {
+        if is_horizontal_rule_line(&lines[idx]) {
+            bottom_rule = Some(idx);
+            break;
+        }
+    }
+    if let Some(bottom) = bottom_rule
+        && bottom >= 2
+    {
+        let search_from = bottom.saturating_sub(8);
+        let mut top_rule = None;
+        for idx in (search_from..bottom - 1).rev() {
+            if is_horizontal_rule_line(&lines[idx]) {
+                top_rule = Some(idx);
+                break;
+            }
+        }
+        if let Some(top) = top_rule {
+            let interior = &lines[top + 1..bottom];
+            if !is_numbered_choice_menu(interior) {
+                let has_prompt = interior.iter().any(|line| {
+                    let inner = line
+                        .trim()
+                        .trim_start_matches(['│', '┃', '▎', '▏', ' '])
+                        .trim_end_matches(['│', '┃', ' ']);
+                    inner.starts_with('❯') || inner.starts_with('›')
+                });
+                if has_prompt {
+                    return Some(top..bottom + 1);
+                }
+            }
+        }
+    }
+
+    // Pattern 2: Modern Copilot CLI shaded left-bar input box (`┃` / `▎` / `│` between
+    // the repo/environment header line and the bottom Copilot status footer line).
+    // Returns `box_start..footer_idx` so the status/model/Working footer row stays visible!
+    let footer_idx = (last_non_empty.saturating_sub(2)..=last_non_empty)
+        .rev()
+        .find(|&idx| is_copilot_footer_line(&lines[idx]))?;
+    if footer_idx < 1 {
+        return None;
+    }
+
+    // Prefer anchoring right below the Copilot repo/environment header row
+    let header_search_from = footer_idx.saturating_sub(9);
+    if let Some(header_idx) = (header_search_from..footer_idx)
+        .rev()
+        .find(|&idx| is_copilot_header_line(&lines[idx]))
+    {
+        let box_start = header_idx + 1;
+        if box_start < footer_idx {
+            let interior = &lines[box_start..footer_idx];
+            if !is_numbered_choice_menu(interior)
+                && interior
+                    .iter()
+                    .any(|l| is_left_bar_prompt_line(l) || l.trim().is_empty())
+            {
+                return Some(box_start..footer_idx);
+            }
+        }
+    }
+
+    // Fallback without header row: contiguous left-bar prompt rows directly above footer
+    let mut box_start = footer_idx;
+    let min_start = footer_idx.saturating_sub(8);
+    while box_start > min_start && is_left_bar_prompt_line(&lines[box_start - 1]) {
+        box_start -= 1;
+    }
+    if box_start < footer_idx && !is_numbered_choice_menu(&lines[box_start..footer_idx]) {
+        return Some(box_start..footer_idx);
+    }
+
+    None
+}
+
+fn open_url_in_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_urls_and_local_file_paths_in_terminal_lines() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let url_line = "Visit https://github.com/sunmi/app?q=1. for details";
+        let link = detect_link_at_col(url_line, 12, dir).expect("should detect URL");
+        assert_eq!(
+            link,
+            TerminalLink::Url {
+                url: "https://github.com/sunmi/app?q=1".to_string(),
+                start_col: 6,
+                end_col: 38,
+            }
+        );
+
+        let file_line = "error at src/main.rs:42:5 in build";
+        let file_link = detect_link_at_col(file_line, 14, dir).expect("should detect local file");
+        match file_link {
+            TerminalLink::File { path, line, .. } => {
+                assert!(path.ends_with("src/main.rs"));
+                assert_eq!(line, Some(42));
+            }
+            other => panic!("expected File link, got {other:?}"),
+        }
+    }
 
     #[test]
     fn formats_dropped_file_paths_and_bracketed_paste_safely() {
@@ -1348,6 +2070,83 @@ mod tests {
             terminal::encode_paste_bytes("/tmp/a.png\x1b[201~injected", true),
             b"\x1b[200~/tmp/a.pnginjected\x1b[201~".to_vec()
         );
+    }
+
+    #[test]
+    fn detects_copilot_tui_prompt_box_without_hiding_shell_or_menus() {
+        let copilot_tail: Vec<String> = [
+            "Assistant response line 1",
+            " ~/AIProjects/wave-native [⎇ main*%]   Run on: This computer",
+            "────────────────────────────────────────",
+            "❯",
+            "────────────────────────────────────────",
+            " ← open sidebar · Interactive · Manual Approval   GPT-6 Luna · Medium · (0%)",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(detect_tui_prompt_box(&copilot_tail), Some(2..5));
+
+        // Immediately after expanding PTY rows by hidden_tui_rows, vt100 appends blank rows
+        // before Copilot CLI handles SIGWINCH; detection must remain stable (no oscillation).
+        let mut post_resize = copilot_tail.clone();
+        post_resize.extend(std::iter::repeat_n(String::new(), 4));
+        assert_eq!(detect_tui_prompt_box(&post_resize), Some(2..5));
+
+        let labeled_rule: Vec<String> = [
+            "Assistant output",
+            "─── Plan Mode ──────────────────────────────",
+            "❯ ",
+            "────────────────────────────────────────────",
+            " shift+tab switch mode",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(detect_tui_prompt_box(&labeled_rule), Some(1..4));
+
+        // Modern Copilot CLI shaded left-bar input box (hides ONLY the ┃ box, keeping status/model footer)
+        let shaded_bar: Vec<String> = [
+            " ! Failed to load 1 skill. Run /skills for more details.",
+            " ~/AndroidProjects/OsAgent [⎇ feature/ui-dev%]   Run on: This computer ctrl+e change environment · YOLO",
+            "┃ ",
+            " Autopilot · Allow All · ◉ Working · 1.6 KiB ctrl+c interrupt   Gemini 4 Neon · Medium · (58%)",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(detect_tui_prompt_box(&shaded_bar), Some(2..3));
+
+        // Shaded bar without header row still hides only the left-bar prompt row
+        let shaded_bar_no_header: Vec<String> = [
+            "Assistant response",
+            "▎ hello",
+            " ← open sidebar · Interactive · / commands   GPT-6 Luna · Medium · (10%)",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(detect_tui_prompt_box(&shaded_bar_no_header), Some(1..2));
+
+        let menu_tail: Vec<String> = [
+            "────────────────────────────────────────",
+            "❯ 1. Allow once",
+            "  2. Allow always",
+            "────────────────────────────────────────",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(detect_tui_prompt_box(&menu_tail), None);
+
+        let shell_tail: Vec<String> = [
+            "total 16",
+            "sm4884@MacBook wave-native % ",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(detect_tui_prompt_box(&shell_tail), None);
     }
 }
 

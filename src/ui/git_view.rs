@@ -8,7 +8,7 @@ use egui::{
 
 use crate::git::{
     ChangedFileTreeNode, DiffLineKind, FileDiffModalState, GitViewTab, ProjectGitCache,
-    RefTreeNode, SideBySideRow, inline_diff_spans,
+    RefTreeNode, SideBySideRow, diff_hunk_row_indices, inline_diff_spans,
 };
 use crate::model::{PanelLayout, ThemeMode};
 use crate::theme::{self, Icon};
@@ -126,6 +126,10 @@ pub fn render_git_toolbar_controls(
                             ),
                     );
                     if resp.changed() {
+                        cache.apply_search_filter_async();
+                    }
+                    if !cache.query.is_empty() && ui.small_button("×").clicked() {
+                        cache.query.clear();
                         cache.apply_search_filter_async();
                     }
                 });
@@ -1202,6 +1206,9 @@ fn render_diff_modal(ctx: &egui::Context, cache: &mut ProjectGitCache) {
                     ui.set_height(modal_h);
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
 
+                    let hunk_rows = diff_hunk_row_indices(&modal.rows);
+                    let mut hunk_cursor = cache.diff_hunk_cursor;
+                    let mut scroll_to_row = cache.pending_diff_scroll_row.take();
                     render_diff_modal_header(
                         ui,
                         modal,
@@ -1209,9 +1216,13 @@ fn render_diff_modal(ctx: &egui::Context, cache: &mut ProjectGitCache) {
                         file_list.len(),
                         prev_file.as_deref(),
                         next_file.as_deref(),
+                        &hunk_rows,
+                        &mut hunk_cursor,
+                        &mut scroll_to_row,
                         &mut switch_file,
                         &mut close_modal,
                     );
+                    cache.diff_hunk_cursor = hunk_cursor;
 
                     // Header / body divider
                     ui.painter().hline(
@@ -1228,6 +1239,7 @@ fn render_diff_modal(ctx: &egui::Context, cache: &mut ProjectGitCache) {
                         body_h,
                         &mut split_ratio,
                         "git-diff-modal-center-splitter",
+                        scroll_to_row,
                     );
                 });
         });
@@ -1253,6 +1265,9 @@ fn render_diff_modal_header(
     total_files: usize,
     prev_file: Option<&str>,
     next_file: Option<&str>,
+    hunk_rows: &[usize],
+    hunk_cursor: &mut usize,
+    scroll_to_row: &mut Option<usize>,
     switch_file: &mut Option<(String, bool)>,
     close_modal: &mut bool,
 ) {
@@ -1332,6 +1347,48 @@ fn render_diff_modal_header(
                         *close_modal = true;
                     }
 
+                    if !hunk_rows.is_empty() {
+                        if *hunk_cursor >= hunk_rows.len() {
+                            *hunk_cursor = 0;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("↓").size(12.0))
+                                    .fill(theme::bg_surface())
+                                    .stroke(Stroke::new(1.0, theme::border()))
+                                    .corner_radius(CornerRadius::same(theme::RADIUS_SM)),
+                            )
+                            .on_hover_text("下一处差异块")
+                            .clicked()
+                        {
+                            *hunk_cursor = (*hunk_cursor + 1) % hunk_rows.len();
+                            *scroll_to_row = Some(hunk_rows[*hunk_cursor]);
+                        }
+                        ui.label(
+                            RichText::new(format!("{}/{} 处", *hunk_cursor + 1, hunk_rows.len()))
+                                .size(11.0)
+                                .monospace()
+                                .color(theme::text_muted()),
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("↑").size(12.0))
+                                    .fill(theme::bg_surface())
+                                    .stroke(Stroke::new(1.0, theme::border()))
+                                    .corner_radius(CornerRadius::same(theme::RADIUS_SM)),
+                            )
+                            .on_hover_text("上一处差异块")
+                            .clicked()
+                        {
+                            *hunk_cursor = if *hunk_cursor == 0 {
+                                hunk_rows.len() - 1
+                            } else {
+                                *hunk_cursor - 1
+                            };
+                            *scroll_to_row = Some(hunk_rows[*hunk_cursor]);
+                        }
+                    }
+
                     let toggle_label = if modal.full_context {
                         "仅看改动 (±5行)"
                     } else {
@@ -1407,6 +1464,7 @@ fn render_side_by_side_diff_panes(
     body_h: f32,
     split_ratio: &mut f32,
     splitter_id: &str,
+    scroll_to_row: Option<usize>,
 ) {
     let ratio = split_ratio.clamp(0.15, 0.85);
     let top_y = ui.cursor().top();
@@ -1420,7 +1478,7 @@ fn render_side_by_side_diff_panes(
         Stroke::new(1.0, theme::border()),
     );
 
-    render_diff_modal_body(ui, modal, total_w, body_h, ratio);
+    render_diff_modal_body(ui, modal, total_w, body_h, ratio, scroll_to_row);
 
     // Full-height interactive center drag handle (10px hit target centered on the divider)
     let bottom_y = (top_y + 27.0 + body_h).max(ui.cursor().top());
@@ -1524,6 +1582,7 @@ fn render_diff_modal_body(
     modal_w: f32,
     body_h: f32,
     split_ratio: f32,
+    scroll_to_row: Option<usize>,
 ) {
     if let Some(err) = &modal.error {
         ui.allocate_ui_with_layout(
@@ -1573,11 +1632,14 @@ fn render_diff_modal_body(
 
     let left_col_w = (modal_w * split_ratio).floor();
 
-    ScrollArea::vertical()
+    let mut scroll = ScrollArea::vertical()
         .id_salt(("git-side-by-side-diff", &modal.commit_hash, &modal.file_path, modal.full_context))
         .max_height(body_h)
-        .auto_shrink([false, false])
-        .show_rows(ui, row_h, modal.rows.len(), |ui, row_range| {
+        .auto_shrink([false, false]);
+    if let Some(target_row) = scroll_to_row {
+        scroll = scroll.vertical_scroll_offset(target_row.saturating_sub(2) as f32 * row_h);
+    }
+    scroll.show_rows(ui, row_h, modal.rows.len(), |ui, row_range| {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             let avail_w = ui.available_width();
             for row_idx in row_range {
@@ -1800,22 +1862,29 @@ fn render_local_changes_view(
     let mut toggled_dir: Option<String> = None;
     let mut toggle_full_ctx: Option<(String, bool)> = None;
     let mut open_fullscreen: Option<(String, bool)> = None;
+    let mut stage_path: Option<String> = None;
+    let mut unstage_path: Option<String> = None;
+    let mut ask_discard: Option<(String, bool)> = None;
+    let mut do_stage_all = false;
+    let mut do_commit = false;
     if cache.diff_split_ratio <= 0.0 {
         cache.diff_split_ratio = 0.5;
     }
     let mut split_ratio = cache.diff_split_ratio.clamp(0.15, 0.85);
+    let commit_panel_h = 132.0_f32;
+    let tree_scroll_h = (total_h - commit_panel_h).max(100.0);
 
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
 
-        // Left column: Android Studio style Changes + Unversioned Files tree
+        // Left column: Android Studio style Changes + Unversioned Files tree + Commit box
         ui.allocate_ui_with_layout(
             vec2(left_w, total_h),
             Layout::top_down(Align::Min),
             |ui| {
                 ScrollArea::vertical()
                     .id_salt("git-local-changes-tree-scroll")
-                    .max_height(total_h)
+                    .max_height(tree_scroll_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         Frame::new().inner_margin(Margin::same(10)).show(ui, |ui| {
@@ -1913,6 +1982,72 @@ fn render_local_changes_view(
                             }
                         });
                     });
+
+                // Bottom Commit panel
+                ui.painter().hline(
+                    ui.available_rect_before_wrap().x_range(),
+                    ui.cursor().top(),
+                    Stroke::new(1.0, theme::border()),
+                );
+                Frame::new()
+                    .fill(theme::bg_surface())
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_min_width((left_w - 20.0).max(160.0));
+                        ui.add(
+                            TextEdit::multiline(&mut cache.commit_message)
+                                .hint_text("输入 Commit 提交信息...")
+                                .desired_rows(3)
+                                .desired_width(f32::INFINITY)
+                                .font(FontId::proportional(12.0)),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if let Some(status) = &cache.action_status {
+                                ui.label(
+                                    RichText::new(status)
+                                        .size(11.0)
+                                        .color(theme::green()),
+                                );
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let can_commit = !cache.action_in_flight
+                                    && !cache.commit_message.trim().is_empty();
+                                if ui
+                                    .add_enabled(
+                                        can_commit,
+                                        egui::Button::new(
+                                            RichText::new("Commit")
+                                                .size(11.5)
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(theme::accent())
+                                        .corner_radius(CornerRadius::same(theme::RADIUS_SM)),
+                                    )
+                                    .clicked()
+                                {
+                                    do_commit = true;
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !cache.action_in_flight
+                                            && cache.local_changes.total_count() > 0,
+                                        egui::Button::new(
+                                            RichText::new("Stage 全部")
+                                                .size(11.5)
+                                                .color(theme::text_primary()),
+                                        )
+                                        .fill(theme::bg_inset())
+                                        .stroke(Stroke::new(1.0, theme::border()))
+                                        .corner_radius(CornerRadius::same(theme::RADIUS_SM)),
+                                    )
+                                    .clicked()
+                                {
+                                    do_stage_all = true;
+                                }
+                            });
+                        });
+                    });
             },
         );
 
@@ -2000,6 +2135,60 @@ fn render_local_changes_view(
                                             Some((preview.file_path.clone(), preview.full_context));
                                     }
 
+                                    let is_unv = preview.status == "U";
+                                    if ui
+                                        .add_enabled(
+                                            !cache.action_in_flight,
+                                            egui::Button::new(
+                                                RichText::new("Discard")
+                                                    .size(11.5)
+                                                    .color(theme::red()),
+                                            )
+                                            .fill(theme::red_bg())
+                                            .stroke(Stroke::new(1.0, theme::red().gamma_multiply(0.4)))
+                                            .corner_radius(CornerRadius::same(theme::RADIUS_SM)),
+                                        )
+                                        .on_hover_text("丢弃该文件的本地修改（需二次确认）")
+                                        .clicked()
+                                    {
+                                        ask_discard = Some((preview.file_path.clone(), is_unv));
+                                    }
+
+                                    if !is_unv
+                                        && ui
+                                            .add_enabled(
+                                                !cache.action_in_flight,
+                                                egui::Button::new(
+                                                    RichText::new("Unstage")
+                                                        .size(11.5)
+                                                        .color(theme::text_primary()),
+                                                )
+                                                .fill(theme::bg_surface())
+                                                .stroke(Stroke::new(1.0, theme::border()))
+                                                .corner_radius(CornerRadius::same(theme::RADIUS_SM)),
+                                            )
+                                            .clicked()
+                                    {
+                                        unstage_path = Some(preview.file_path.clone());
+                                    }
+
+                                    if ui
+                                        .add_enabled(
+                                            !cache.action_in_flight,
+                                            egui::Button::new(
+                                                RichText::new("Stage")
+                                                    .size(11.5)
+                                                    .color(theme::green()),
+                                            )
+                                            .fill(theme::green_bg())
+                                            .stroke(Stroke::new(1.0, theme::green().gamma_multiply(0.4)))
+                                            .corner_radius(CornerRadius::same(theme::RADIUS_SM)),
+                                        )
+                                        .clicked()
+                                    {
+                                        stage_path = Some(preview.file_path.clone());
+                                    }
+
                                     if preview.status != "U" {
                                         let ctx_label = if preview.full_context {
                                             "仅看改动 (±5行)"
@@ -2023,6 +2212,46 @@ fn render_local_changes_view(
                                             ));
                                         }
                                     }
+
+                                    let hunk_rows = diff_hunk_row_indices(&preview.rows);
+                                    if !hunk_rows.is_empty() {
+                                        if cache.diff_hunk_cursor >= hunk_rows.len() {
+                                            cache.diff_hunk_cursor = 0;
+                                        }
+                                        if ui
+                                            .small_button("↓")
+                                            .on_hover_text("下一处差异块")
+                                            .clicked()
+                                        {
+                                            cache.diff_hunk_cursor =
+                                                (cache.diff_hunk_cursor + 1) % hunk_rows.len();
+                                            cache.pending_diff_scroll_row =
+                                                Some(hunk_rows[cache.diff_hunk_cursor]);
+                                        }
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}/{}",
+                                                cache.diff_hunk_cursor + 1,
+                                                hunk_rows.len()
+                                            ))
+                                            .size(11.0)
+                                            .monospace()
+                                            .color(theme::text_muted()),
+                                        );
+                                        if ui
+                                            .small_button("↑")
+                                            .on_hover_text("上一处差异块")
+                                            .clicked()
+                                        {
+                                            cache.diff_hunk_cursor = if cache.diff_hunk_cursor == 0 {
+                                                hunk_rows.len() - 1
+                                            } else {
+                                                cache.diff_hunk_cursor - 1
+                                            };
+                                            cache.pending_diff_scroll_row =
+                                                Some(hunk_rows[cache.diff_hunk_cursor]);
+                                        }
+                                    }
                                 });
                             });
                         });
@@ -2034,6 +2263,7 @@ fn render_local_changes_view(
                     );
 
                     let body_h = (total_h - 66.0).max(120.0);
+                    let scroll_row = cache.pending_diff_scroll_row.take();
                     render_side_by_side_diff_panes(
                         ui,
                         preview,
@@ -2041,6 +2271,7 @@ fn render_local_changes_view(
                         body_h,
                         &mut split_ratio,
                         "git-local-diff-center-splitter",
+                        scroll_row,
                     );
                 } else {
                     let msg = if cache.loading_local_diff || cache.loading_local_changes {
@@ -2065,6 +2296,62 @@ fn render_local_changes_view(
     });
 
     cache.diff_split_ratio = split_ratio;
+
+    if let Some(path) = stage_path {
+        cache.start_stage_file(&path);
+    } else if let Some(path) = unstage_path {
+        cache.start_unstage_file(&path);
+    } else if let Some(target) = ask_discard {
+        cache.pending_discard = Some(target);
+    } else if do_stage_all {
+        cache.start_stage_all();
+    } else if do_commit {
+        cache.start_commit();
+    }
+
+    if let Some((path, is_unversioned)) = cache.pending_discard.clone() {
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new("确认丢弃本地修改")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .fixed_size(vec2(380.0, 120.0))
+            .show(ui.ctx(), |ui| {
+                let desc = if is_unversioned {
+                    format!("确定永久删除未跟踪文件 `{path}`？此操作不可撤销。")
+                } else {
+                    format!("确定丢弃 `{path}` 的未暂存修改？此操作不可撤销。")
+                };
+                ui.label(RichText::new(desc).size(12.5).color(theme::text_primary()));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("确认丢弃").color(Color32::WHITE),
+                                )
+                                .fill(theme::red())
+                                .corner_radius(CornerRadius::same(theme::RADIUS_SM)),
+                            )
+                            .clicked()
+                        {
+                            confirm = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+        if confirm {
+            cache.pending_discard = None;
+            cache.start_discard_file(&path, is_unversioned);
+        } else if cancel {
+            cache.pending_discard = None;
+        }
+    }
 
     if let Some(dir) = toggled_dir
         && !cache.collapsed_local_dirs.remove(&dir)

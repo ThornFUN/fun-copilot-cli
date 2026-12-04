@@ -476,12 +476,151 @@ impl AgentConsoleApp {
                     };
                 }
             }
+            TerminalAction::OpenFileAt { path, line } => {
+                if let Some(dir) = self
+                    .state
+                    .projects
+                    .get(active_proj_idx)
+                    .map(|p| p.dir.clone())
+                {
+                    self.state.active_view = ActiveView::Files;
+                    self.ensure_files_cache(&dir);
+                    if let Some(cache) = self.files_caches.get_mut(&dir) {
+                        cache.open_file(&path);
+                        cache.locate_file(&path);
+                        if let Some(line_1based) = line {
+                            cache.pending_scroll_line = Some(line_1based.saturating_sub(1));
+                            if let Some(doc) = cache.active_doc_mut() {
+                                doc.fast_text_preview = true;
+                            }
+                        }
+                    }
+                    self.save_workspace();
+                }
+            }
+            TerminalAction::FontSizeChanged => {
+                self.save_workspace();
+            }
         }
     }
 
     fn toggle_sidebar(&mut self) {
         self.state.layout.sidebar_collapsed = !self.state.layout.sidebar_collapsed;
         self.save_workspace();
+    }
+
+    fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
+        let (
+            toggle_sidebar,
+            new_session,
+            close_session,
+            prev_session,
+            next_session,
+            show_files,
+            show_git,
+            show_terminal,
+            quick_open,
+        ) = ctx.input(|i| {
+            let primary = if cfg!(target_os = "macos") {
+                i.modifiers.mac_cmd && !i.modifiers.ctrl && !i.modifiers.alt
+            } else {
+                i.modifiers.ctrl && i.modifiers.shift && !i.modifiers.alt
+            };
+            let shifted = if cfg!(target_os = "macos") {
+                primary && i.modifiers.shift
+            } else {
+                primary
+            };
+            let unshifted = if cfg!(target_os = "macos") {
+                primary && !i.modifiers.shift
+            } else {
+                primary
+            };
+            (
+                unshifted && i.key_pressed(egui::Key::B),
+                unshifted && i.key_pressed(egui::Key::T),
+                unshifted && i.key_pressed(egui::Key::W),
+                unshifted && i.key_pressed(egui::Key::OpenBracket),
+                unshifted && i.key_pressed(egui::Key::CloseBracket),
+                shifted && i.key_pressed(egui::Key::E),
+                shifted && i.key_pressed(egui::Key::G),
+                shifted && i.key_pressed(egui::Key::T),
+                unshifted && i.key_pressed(egui::Key::P),
+            )
+        });
+
+        if toggle_sidebar {
+            self.toggle_sidebar();
+            return;
+        }
+        if show_files {
+            self.switch_view(ActiveView::Files);
+            return;
+        }
+        if show_git {
+            self.switch_view(ActiveView::Git);
+            return;
+        }
+        if show_terminal {
+            self.switch_view(ActiveView::Terminal);
+            return;
+        }
+        if quick_open {
+            if let Some(dir) = self
+                .state
+                .projects
+                .get(self.state.active_project)
+                .map(|p| p.dir.clone())
+            {
+                self.switch_view(ActiveView::Files);
+                if let Some(cache) = self.files_caches.get_mut(&dir) {
+                    cache.open_quick_open();
+                }
+            }
+            return;
+        }
+
+        let proj_idx = self.state.active_project;
+        if new_session {
+            if !self.state.projects.is_empty() {
+                self.modal = ModalState::NewSession {
+                    project_idx: proj_idx,
+                    initial_prompt: String::new(),
+                    mode: SessionMode::default(),
+                    auto_launch_copilot: false,
+                    error: None,
+                };
+            }
+            return;
+        }
+
+        if close_session {
+            if let Some(project) = self.state.projects.get_mut(proj_idx)
+                && project.sessions.len() > 1
+            {
+                let sess_idx = project.active_session;
+                if project.remove_session(sess_idx).is_some() {
+                    self.terminal_errors.clear();
+                    let next_sess = project.active_session;
+                    self.set_active_project(proj_idx, Some(next_sess));
+                }
+            }
+            return;
+        }
+
+        if (prev_session || next_session)
+            && let Some(project) = self.state.projects.get(proj_idx)
+            && project.sessions.len() > 1
+        {
+            let len = project.sessions.len();
+            let cur = project.active_session.min(len - 1);
+            let target = if prev_session {
+                if cur == 0 { len - 1 } else { cur - 1 }
+            } else {
+                (cur + 1) % len
+            };
+            self.set_active_project(proj_idx, Some(target));
+        }
     }
 
     fn toggle_theme(&mut self, ctx: &egui::Context) {
@@ -695,6 +834,7 @@ impl AgentConsoleApp {
                                 .get(&(active_proj_idx, active_sess_idx))
                                 .cloned();
 
+                            let mut font_size = self.state.terminal_font_size;
                             let term_action = if let Some(project) =
                                 self.state.projects.get_mut(active_proj_idx)
                             {
@@ -708,6 +848,7 @@ impl AgentConsoleApp {
                                     &mut self.terminal_focused,
                                     modal_open,
                                     (active_proj_idx, active_sess_idx),
+                                    &mut font_size,
                                 )
                             } else {
                                 terminal_view::render_terminal_view(
@@ -718,8 +859,10 @@ impl AgentConsoleApp {
                                     &mut self.terminal_focused,
                                     modal_open,
                                     (0, 0),
+                                    &mut font_size,
                                 )
                             };
+                            self.state.terminal_font_size = font_size;
 
                             if let Some(action) = term_action {
                                 self.handle_terminal_action(
@@ -842,19 +985,9 @@ impl eframe::App for AgentConsoleApp {
             self.handle_modal_action(action);
         }
 
-        // Toggle sidebar shortcut: Cmd+B on macOS, Ctrl+Shift+B elsewhere (avoids hijacking tmux Ctrl+B)
+        // Global shortcuts (Cmd+<key> on macOS; Ctrl+Shift+<key> elsewhere to avoid terminal Ctrl collisions)
         if matches!(self.modal, ModalState::None) {
-            let toggle_shortcut = ctx.input(|i| {
-                let pressed_b = i.key_pressed(egui::Key::B);
-                if cfg!(target_os = "macos") {
-                    pressed_b && i.modifiers.mac_cmd && !i.modifiers.ctrl && !i.modifiers.alt
-                } else {
-                    pressed_b && i.modifiers.ctrl && i.modifiers.shift && !i.modifiers.alt
-                }
-            });
-            if toggle_shortcut {
-                self.toggle_sidebar();
-            }
+            self.handle_global_shortcuts(&ctx);
         }
 
         // Main outer canvas with macOS titlebar safe-area inset at top so traffic lights never overlap cards

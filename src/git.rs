@@ -182,6 +182,10 @@ enum GitAsyncEvent {
         req_id: u64,
         state: Box<FileDiffModalState>,
     },
+    ActionDone {
+        result: Result<String, String>,
+        refresh_commits: bool,
+    },
 }
 
 #[derive(Default)]
@@ -205,6 +209,12 @@ pub struct ProjectGitCache {
     pub local_diff_preview: Option<FileDiffModalState>,
     pub diff_modal: Option<FileDiffModalState>,
     pub diff_split_ratio: f32,
+    pub diff_hunk_cursor: usize,
+    pub pending_diff_scroll_row: Option<usize>,
+    pub commit_message: String,
+    pub pending_discard: Option<(String, bool)>,
+    pub action_status: Option<String>,
+    pub action_in_flight: bool,
     pub error: Option<String>,
     pub loaded: bool,
     pub loading_repo: bool,
@@ -432,6 +442,7 @@ impl ProjectGitCache {
             || self.loading_detail
             || self.loading_local_diff
             || self.loading_modal
+            || self.action_in_flight
     }
 
     fn ensure_async_tx(&mut self) -> Sender<GitAsyncEvent> {
@@ -959,11 +970,165 @@ impl ProjectGitCache {
                     }
                     self.loading_modal = false;
                     self.diff_modal = Some(*state);
+                    self.diff_hunk_cursor = 0;
+                }
+                GitAsyncEvent::ActionDone {
+                    result,
+                    refresh_commits,
+                } => {
+                    self.action_in_flight = false;
+                    match result {
+                        Ok(msg) => {
+                            self.action_status = Some(msg);
+                            self.error = None;
+                            if refresh_commits {
+                                self.commit_message.clear();
+                                self.start_refresh_commits();
+                            }
+                            self.start_refresh_local_changes();
+                        }
+                        Err(err) => {
+                            self.error = Some(err);
+                        }
+                    }
                 }
             }
         }
         true
     }
+
+    pub fn start_stage_file(&mut self, file_path: &str) {
+        let Some(root) = self.repository.as_ref().map(|r| r.root.clone()) else {
+            return;
+        };
+        let tx = self.ensure_async_tx();
+        let path = file_path.to_string();
+        self.action_in_flight = true;
+        thread::spawn(move || {
+            let res = stage_file(&root, &path).map(|()| format!("已暂存 {path}"));
+            let _ = tx.send(GitAsyncEvent::ActionDone {
+                result: res,
+                refresh_commits: false,
+            });
+        });
+    }
+
+    pub fn start_stage_all(&mut self) {
+        let Some(root) = self.repository.as_ref().map(|r| r.root.clone()) else {
+            return;
+        };
+        let tx = self.ensure_async_tx();
+        self.action_in_flight = true;
+        thread::spawn(move || {
+            let res = stage_all(&root).map(|()| "已暂存全部改动".to_string());
+            let _ = tx.send(GitAsyncEvent::ActionDone {
+                result: res,
+                refresh_commits: false,
+            });
+        });
+    }
+
+    pub fn start_unstage_file(&mut self, file_path: &str) {
+        let Some(root) = self.repository.as_ref().map(|r| r.root.clone()) else {
+            return;
+        };
+        let tx = self.ensure_async_tx();
+        let path = file_path.to_string();
+        self.action_in_flight = true;
+        thread::spawn(move || {
+            let res = unstage_file(&root, &path).map(|()| format!("已取消暂存 {path}"));
+            let _ = tx.send(GitAsyncEvent::ActionDone {
+                result: res,
+                refresh_commits: false,
+            });
+        });
+    }
+
+    pub fn start_discard_file(&mut self, file_path: &str, is_unversioned: bool) {
+        let Some(root) = self.repository.as_ref().map(|r| r.root.clone()) else {
+            return;
+        };
+        let tx = self.ensure_async_tx();
+        let path = file_path.to_string();
+        self.action_in_flight = true;
+        thread::spawn(move || {
+            let res = discard_file(&root, &path, is_unversioned).map(|()| format!("已丢弃 {path}"));
+            let _ = tx.send(GitAsyncEvent::ActionDone {
+                result: res,
+                refresh_commits: false,
+            });
+        });
+    }
+
+    pub fn start_commit(&mut self) {
+        let msg = self.commit_message.trim().to_string();
+        if msg.is_empty() {
+            self.error = Some("请输入提交信息".to_string());
+            return;
+        }
+        let Some(root) = self.repository.as_ref().map(|r| r.root.clone()) else {
+            return;
+        };
+        let tx = self.ensure_async_tx();
+        self.action_in_flight = true;
+        thread::spawn(move || {
+            let res = commit_staged(&root, &msg).map(|()| "提交成功".to_string());
+            let _ = tx.send(GitAsyncEvent::ActionDone {
+                result: res,
+                refresh_commits: true,
+            });
+        });
+    }
+}
+
+pub fn stage_file(root: &Path, file_path: &str) -> Result<(), String> {
+    git_output(root, ["add", "--", file_path]).map(|_| ())
+}
+
+pub fn stage_all(root: &Path) -> Result<(), String> {
+    git_output(root, ["add", "-A"]).map(|_| ())
+}
+
+pub fn unstage_file(root: &Path, file_path: &str) -> Result<(), String> {
+    git_output(root, ["restore", "--staged", "--", file_path])
+        .or_else(|_| git_output(root, ["reset", "HEAD", "--", file_path]))
+        .map(|_| ())
+}
+
+pub fn discard_file(root: &Path, file_path: &str, is_unversioned: bool) -> Result<(), String> {
+    if is_unversioned {
+        let target = root.join(file_path);
+        if target.is_dir() {
+            std::fs::remove_dir_all(&target)
+                .map_err(|e| format!("删除未跟踪目录失败：{e}"))?;
+        } else if target.exists() {
+            std::fs::remove_file(&target)
+                .map_err(|e| format!("删除未跟踪文件失败：{e}"))?;
+        }
+        Ok(())
+    } else {
+        git_output(root, ["checkout", "--", file_path]).map(|_| ())
+    }
+}
+
+pub fn commit_staged(root: &Path, message: &str) -> Result<(), String> {
+    git_output(root, ["commit", "-m", message]).map(|_| ())
+}
+
+/// Returns the starting row index of each contiguous changed hunk in a side-by-side diff.
+pub fn diff_hunk_row_indices(rows: &[SideBySideRow]) -> Vec<usize> {
+    let mut indices = Vec::new();
+    let mut in_change = false;
+    for (idx, row) in rows.iter().enumerate() {
+        let is_changed = !matches!(row.kind, DiffLineKind::Context | DiffLineKind::HunkHeader);
+        if is_changed && !in_change {
+            indices.push(idx);
+            in_change = true;
+        } else if !is_changed {
+            in_change = false;
+        }
+    }
+    indices
 }
 
 pub fn inspect(path: &Path) -> Result<Repository, String> {
@@ -1691,12 +1856,18 @@ impl FileTreeBuilder {
         let mut nodes = Vec::new();
         let mut total_count = 0;
 
-        for (dir_name, builder) in self.dirs {
-            let path = if prefix.is_empty() {
+        for (mut dir_name, mut builder) in self.dirs {
+            let mut path = if prefix.is_empty() {
                 dir_name.clone()
             } else {
                 format!("{prefix}/{dir_name}")
             };
+            while builder.files.is_empty() && builder.dirs.len() == 1 {
+                let (child_name, child_builder) = builder.dirs.into_iter().next().unwrap();
+                dir_name = format!("{dir_name}/{child_name}");
+                path = format!("{path}/{child_name}");
+                builder = child_builder;
+            }
             let (children, count) = builder.into_nodes(&path);
             total_count += count;
             nodes.push(ChangedFileTreeNode {
@@ -1964,11 +2135,10 @@ mod tests {
         ];
         let tree = build_changed_file_tree(&files);
         assert_eq!(tree.len(), 2);
-        assert_eq!(tree[0].name, "src");
+        assert_eq!(tree[0].name, "src/ui");
         assert!(tree[0].is_dir);
         assert_eq!(tree[0].file_count, 2);
-        assert_eq!(tree[0].children[0].name, "ui");
-        assert_eq!(tree[0].children[0].file_count, 2);
+        assert_eq!(tree[0].children.len(), 2);
         assert_eq!(tree[1].name, "Cargo.toml");
     }
 
@@ -2143,5 +2313,8 @@ index 1111111..2222222 100644
             super::inline_diff_spans("    val 阈值 = 1000", "    val 阈值 = 1500");
         assert_eq!(&"    val 阈值 = 1000"[ls..le], "0");
         assert_eq!(&"    val 阈值 = 1500"[rs..re], "5");
+
+        let hunks = super::diff_hunk_row_indices(&rows);
+        assert_eq!(hunks, vec![2]);
     }
 }

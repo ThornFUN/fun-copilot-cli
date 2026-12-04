@@ -67,6 +67,10 @@ pub fn render_files_toolbar_controls(
             action = Some(FilesViewAction::OpenNewFileModal);
         }
         ui.add_space(2.0);
+        if theme::toolbar_icon_button(ui, Icon::Search, "快速打开文件 (⌘P)") {
+            cache.open_quick_open();
+        }
+        ui.add_space(2.0);
         if theme::toolbar_icon_button(ui, Icon::CollapseAll, "全部折叠") {
             cache.collapse_all();
         }
@@ -104,16 +108,12 @@ pub fn render_files_toolbar_controls(
                 if theme::toolbar_icon_button_accent(ui, icon, &tip, !doc.markdown_preview) {
                     doc.markdown_preview = !doc.markdown_preview;
                 }
-            } else if matches!(doc.kind, DocumentKind::Text)
-                && doc.can_edit_text
-                && (doc.byte_len > files::LARGE_TEXT_PREVIEW_BYTES
-                    || doc.line_count() > files::LARGE_TEXT_PREVIEW_LINES)
-            {
+            } else if matches!(doc.kind, DocumentKind::Text) && doc.can_edit_text {
                 ui.add_space(4.0);
                 let (icon, tip) = if doc.fast_text_preview {
                     (Icon::Edit, "切换到编辑模式")
                 } else {
-                    (Icon::Eye, "切换回极速预览")
+                    (Icon::Eye, "切换到语法高亮预览")
                 };
                 if theme::toolbar_icon_button_accent(ui, icon, tip, !doc.fast_text_preview) {
                     doc.fast_text_preview = !doc.fast_text_preview;
@@ -136,13 +136,32 @@ pub fn render_files_view(
 ) -> bool {
     let mut layout_changed = false;
 
-    // Cmd+S / Ctrl+S save shortcut
-    if !modal_open
-        && ui.ctx().input(|i| {
-            i.modifiers.command && i.key_pressed(egui::Key::S)
-        })
-    {
-        cache.save_active_doc();
+    // Poll active file for external disk modifications (~1.5s throttled)
+    cache.check_active_doc_external_changes();
+
+    // Keyboard shortcuts: ⌘S save, ⌘P quick open, ⌘F in-file find
+    if !modal_open {
+        ui.ctx().input_mut(|i| {
+            if i.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::S,
+            )) {
+                cache.save_active_doc();
+            }
+            if i.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::P,
+            )) {
+                cache.open_quick_open();
+            }
+            if i.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::F,
+            )) {
+                cache.find_open = true;
+                cache.find_focus_requested = true;
+            }
+        });
     }
 
     ui.vertical(|ui| {
@@ -201,7 +220,173 @@ pub fn render_files_view(
         });
     });
 
+    if cache.quick_open.open && !modal_open {
+        render_quick_open_modal(ui.ctx(), cache);
+    }
+
     layout_changed
+}
+
+fn render_quick_open_modal(ctx: &egui::Context, cache: &mut ProjectFilesCache) {
+    let mut close_modal = false;
+    let mut open_selected: Option<PathBuf> = None;
+
+    let mut matches: Vec<(i32, &str, &PathBuf)> = cache
+        .quick_open
+        .indexed_files
+        .iter()
+        .filter_map(|(rel, path)| {
+            files::fuzzy_score_path(rel, &cache.quick_open.query)
+                .map(|score| (score, rel.as_str(), path))
+        })
+        .collect();
+    matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    let visible_matches: Vec<(String, PathBuf)> = matches
+        .into_iter()
+        .take(30)
+        .map(|(_, rel, path)| (rel.to_string(), path.clone()))
+        .collect();
+
+    if !visible_matches.is_empty() && cache.quick_open.selected_idx >= visible_matches.len() {
+        cache.quick_open.selected_idx = 0;
+    }
+
+    egui::Window::new("快速打开文件")
+        .collapsible(false)
+        .resizable(false)
+        .title_bar(false)
+        .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 68.0))
+        .fixed_size(vec2(540.0, 380.0))
+        .frame(
+            Frame::new()
+                .fill(theme::bg_elevated())
+                .stroke(Stroke::new(1.0, theme::border_strong()))
+                .corner_radius(CornerRadius::same(theme::RADIUS_LG))
+                .inner_margin(Margin::same(12)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let resp = ui.add(
+                    TextEdit::singleline(&mut cache.quick_open.query)
+                        .hint_text("输入文件名或路径关键字模糊搜索 (⌘P)...")
+                        .desired_width(470.0),
+                );
+                if cache.quick_open.focus_requested {
+                    resp.request_focus();
+                    cache.quick_open.focus_requested = false;
+                }
+                if resp.changed() {
+                    cache.quick_open.selected_idx = 0;
+                }
+                if ui.small_button("×").clicked() {
+                    close_modal = true;
+                }
+            });
+
+            ctx.input(|i| {
+                if i.key_pressed(egui::Key::Escape) {
+                    close_modal = true;
+                } else if i.key_pressed(egui::Key::ArrowDown) && !visible_matches.is_empty() {
+                    cache.quick_open.selected_idx =
+                        (cache.quick_open.selected_idx + 1) % visible_matches.len();
+                } else if i.key_pressed(egui::Key::ArrowUp) && !visible_matches.is_empty() {
+                    cache.quick_open.selected_idx = if cache.quick_open.selected_idx == 0 {
+                        visible_matches.len() - 1
+                    } else {
+                        cache.quick_open.selected_idx - 1
+                    };
+                } else if i.key_pressed(egui::Key::Enter)
+                    && let Some((_, path)) = visible_matches.get(cache.quick_open.selected_idx)
+                {
+                    open_selected = Some(path.clone());
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.painter().hline(
+                ui.available_rect_before_wrap().x_range(),
+                ui.cursor().top(),
+                Stroke::new(1.0, theme::border()),
+            );
+            ui.add_space(4.0);
+
+            if visible_matches.is_empty() {
+                ui.centered_and_justified(|ui| {
+                    ui.label(
+                        RichText::new("没有匹配的文件")
+                            .size(12.5)
+                            .color(theme::text_muted()),
+                    );
+                });
+            } else {
+                ScrollArea::vertical()
+                    .id_salt("quick-open-results")
+                    .max_height(315.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (idx, (rel, path)) in visible_matches.iter().enumerate() {
+                            let selected = idx == cache.quick_open.selected_idx;
+                            let (rect, response) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), 28.0),
+                                Sense::click(),
+                            );
+                            if selected {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    CornerRadius::same(theme::RADIUS_SM),
+                                    theme::accent_bg(),
+                                );
+                            } else if response.hovered() {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    CornerRadius::same(theme::RADIUS_SM),
+                                    theme::bg_hover(),
+                                );
+                            }
+                            let (dir_part, file_part) = match rel.rsplit_once('/') {
+                                Some((d, f)) => (Some(d), f),
+                                None => (None, rel.as_str()),
+                            };
+                            let mut text_x = rect.min.x + 10.0;
+                            let name_galley = ui.painter().layout_no_wrap(
+                                file_part.to_string(),
+                                FontId::proportional(12.5),
+                                if selected {
+                                    theme::accent()
+                                } else {
+                                    theme::text_primary()
+                                },
+                            );
+                            ui.painter().galley(
+                                egui::pos2(text_x, rect.center().y - name_galley.size().y * 0.5),
+                                name_galley.clone(),
+                                theme::text_primary(),
+                            );
+                            text_x += name_galley.size().x + 8.0;
+                            if let Some(dir) = dir_part {
+                                ui.painter().text(
+                                    egui::pos2(text_x, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    dir,
+                                    FontId::monospace(11.0),
+                                    theme::text_muted(),
+                                );
+                            }
+                            if response.clicked() {
+                                open_selected = Some(path.clone());
+                            }
+                        }
+                    });
+            }
+        });
+
+    if let Some(path) = open_selected {
+        cache.quick_open.open = false;
+        cache.open_file(&path);
+        cache.locate_file(&path);
+    } else if close_modal {
+        cache.quick_open.open = false;
+    }
 }
 
 fn render_file_tree_pane(ui: &mut Ui, cache: &mut ProjectFilesCache, height: f32) {
@@ -327,6 +512,9 @@ fn render_tree_node(
             *open_file = Some(node.path.clone());
         }
     }
+    if node.is_dir && node.name.contains('/') {
+        response.on_hover_text(&node.name);
+    }
 
     if node.is_dir && !node.collapsed {
         for child in &node.children {
@@ -447,8 +635,184 @@ fn render_editor_pane(ui: &mut Ui, cache: &mut ProjectFilesCache, total_h: f32) 
     );
 
     // Editor / Preview body
-    let body_h = (total_h - 38.0).max(100.0);
+    let mut header_used_h = 38.0_f32;
     let body_w = ui.available_width().max(200.0);
+
+    // External disk-change banner for dirty documents
+    let is_externally_modified = cache
+        .active_doc
+        .as_ref()
+        .and_then(|p| cache.open_docs.iter().find(|d| &d.path == p))
+        .is_some_and(|d| d.externally_modified);
+    if is_externally_modified {
+        let mut do_reload = false;
+        let mut do_dismiss = false;
+        Frame::new()
+            .fill(theme::orange().gamma_multiply(0.14))
+            .inner_margin(Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                ui.set_min_width((body_w - 24.0).max(160.0));
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("⚠ 文件已在外部被修改，当前存在未保存更改")
+                            .size(12.0)
+                            .color(theme::orange()),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("忽略").clicked() {
+                            do_dismiss = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("重新加载").size(11.5).color(Color32::WHITE),
+                                )
+                                .fill(theme::orange())
+                                .corner_radius(CornerRadius::same(4)),
+                            )
+                            .clicked()
+                        {
+                            do_reload = true;
+                        }
+                    });
+                });
+            });
+        header_used_h += 34.0;
+        let root_dir = cache.root_dir.clone();
+        let git_status = cache.git_status.clone();
+        if let Some(doc) = cache.active_doc_mut() {
+            if do_reload {
+                if let Err(err) = doc.reload_from_disk(&root_dir, &git_status) {
+                    cache.error = Some(err);
+                }
+            } else if do_dismiss {
+                doc.externally_modified = false;
+                doc.disk_modified = std::fs::metadata(&doc.path)
+                    .and_then(|m| m.modified())
+                    .ok();
+            }
+        }
+    }
+
+    // In-file ⌘F search bar
+    let mut active_match_line: Option<usize> = None;
+    if cache.find_open {
+        let match_lines: Vec<usize> = {
+            let q = cache.find_query.trim().to_lowercase();
+            if q.is_empty() {
+                Vec::new()
+            } else if let Some(doc) = cache
+                .active_doc
+                .as_ref()
+                .and_then(|p| cache.open_docs.iter().find(|d| &d.path == p))
+            {
+                (0..doc.line_count())
+                    .filter(|&idx| doc.line_str(idx).to_lowercase().contains(&q))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+        if !match_lines.is_empty() && cache.find_current_match >= match_lines.len() {
+            cache.find_current_match = 0;
+        }
+        active_match_line = match_lines.get(cache.find_current_match).copied();
+
+        let mut close_find = false;
+        let mut step_prev = false;
+        let mut step_next = false;
+        Frame::new()
+            .fill(theme::bg_surface())
+            .inner_margin(Margin::symmetric(12, 5))
+            .show(ui, |ui| {
+                ui.set_min_width((body_w - 24.0).max(160.0));
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        TextEdit::singleline(&mut cache.find_query)
+                            .hint_text("页内搜索 (⌘F)...")
+                            .desired_width(220.0),
+                    );
+                    if cache.find_focus_requested {
+                        resp.request_focus();
+                        cache.find_focus_requested = false;
+                    }
+                    if resp.changed() {
+                        cache.find_current_match = 0;
+                        if let Some(&first_line) = match_lines.first() {
+                            cache.pending_scroll_line = Some(first_line);
+                        }
+                    }
+                    if !cache.find_query.trim().is_empty() {
+                        let count_label = if match_lines.is_empty() {
+                            "0/0 行".to_string()
+                        } else {
+                            format!("{}/{} 行", cache.find_current_match + 1, match_lines.len())
+                        };
+                        ui.label(
+                            RichText::new(count_label)
+                                .size(11.5)
+                                .monospace()
+                                .color(theme::text_muted()),
+                        );
+                    }
+                    if ui.small_button("↑").on_hover_text("上一处 (Shift+Enter)").clicked() {
+                        step_prev = true;
+                    }
+                    if ui.small_button("↓").on_hover_text("下一处 (Enter)").clicked() {
+                        step_next = true;
+                    }
+                    if ui.small_button("×").on_hover_text("关闭 (Esc)").clicked() {
+                        close_find = true;
+                    }
+                    if resp.has_focus() {
+                        ui.ctx().input(|i| {
+                            if i.key_pressed(egui::Key::Escape) {
+                                close_find = true;
+                            } else if i.key_pressed(egui::Key::Enter) {
+                                if i.modifiers.shift {
+                                    step_prev = true;
+                                } else {
+                                    step_next = true;
+                                }
+                            }
+                        });
+                    }
+                });
+            });
+        header_used_h += 34.0;
+        ui.painter().hline(
+            ui.available_rect_before_wrap().x_range(),
+            ui.cursor().top(),
+            Stroke::new(1.0, theme::border()),
+        );
+
+        if !match_lines.is_empty() {
+            if step_prev {
+                cache.find_current_match = if cache.find_current_match == 0 {
+                    match_lines.len() - 1
+                } else {
+                    cache.find_current_match - 1
+                };
+                active_match_line = match_lines.get(cache.find_current_match).copied();
+                cache.pending_scroll_line = active_match_line;
+            } else if step_next {
+                cache.find_current_match = (cache.find_current_match + 1) % match_lines.len();
+                active_match_line = match_lines.get(cache.find_current_match).copied();
+                cache.pending_scroll_line = active_match_line;
+            }
+        }
+        if close_find {
+            cache.find_open = false;
+        }
+    }
+
+    let find_query = if cache.find_open && !cache.find_query.trim().is_empty() {
+        Some(cache.find_query.trim().to_string())
+    } else {
+        None
+    };
+    let pending_scroll_line = cache.pending_scroll_line.take();
+    let body_h = (total_h - header_used_h).max(100.0);
     let Some(doc) = cache.active_doc_mut() else {
         return;
     };
@@ -490,11 +854,24 @@ fn render_editor_pane(ui: &mut Ui, cache: &mut ProjectFilesCache, total_h: f32) 
         | DocumentKind::Html
         | DocumentKind::Mermaid
         | DocumentKind::Svg
-        | DocumentKind::Text => doc.fast_text_preview || !doc.can_edit_text,
+        | DocumentKind::Text => {
+            doc.fast_text_preview
+                || !doc.can_edit_text
+                || find_query.is_some()
+                || pending_scroll_line.is_some()
+        }
     };
 
     if use_virtualized_text {
-        render_virtualized_text_preview(ui, doc, body_w, body_h);
+        render_virtualized_text_preview(
+            ui,
+            doc,
+            body_w,
+            body_h,
+            find_query.as_deref(),
+            active_match_line,
+            pending_scroll_line,
+        );
         return;
     }
 
@@ -563,6 +940,9 @@ fn render_virtualized_text_preview(
     doc: &mut files::OpenDocument,
     body_w: f32,
     body_h: f32,
+    search_query: Option<&str>,
+    active_match_line: Option<usize>,
+    pending_scroll_line: Option<usize>,
 ) {
     let total_lines = doc.line_count();
     let size_label = files::format_byte_size(doc.byte_len);
@@ -575,7 +955,7 @@ fn render_virtualized_text_preview(
             ui.set_min_width((body_w - 28.0).max(160.0));
             ui.horizontal(|ui| {
                 let info = if doc.can_edit_text {
-                    format!("大文件极速只读预览 · {total_lines} 行 · {size_label}")
+                    format!("语法高亮只读预览 · {total_lines} 行 · {size_label}")
                 } else {
                     format!(
                         "超大文件极速只读预览 · {total_lines} 行 · {size_label}（已锁定只读防止编辑卡顿）"
@@ -620,12 +1000,18 @@ fn render_virtualized_text_preview(
     let gutter_w = ((digits as f32) * 8.0 + 22.0).max(46.0);
     let mono_font = FontId::monospace(12.5);
     let line_num_font = FontId::monospace(11.5);
+    let lang = files::highlight::Language::from_path(&doc.path);
 
-    ScrollArea::both()
+    let mut scroll_area = ScrollArea::both()
         .id_salt(("files-fast-preview", &doc.path))
         .max_height(scroll_h)
-        .auto_shrink([false, false])
-        .show_rows(ui, row_h, total_lines, |ui, row_range| {
+        .auto_shrink([false, false]);
+    if let Some(target_line) = pending_scroll_line {
+        let target_y = (target_line.saturating_sub(3) as f32) * row_h;
+        scroll_area = scroll_area.vertical_scroll_offset(target_y);
+    }
+
+    scroll_area.show_rows(ui, row_h, total_lines, |ui, row_range| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let min_row_w = (body_w - 16.0).max(200.0);
 
@@ -638,7 +1024,9 @@ fn render_virtualized_text_preview(
 
                 if ui.is_rect_visible(rect) {
                     let painter = ui.painter();
-                    if response.hovered() {
+                    if active_match_line == Some(line_idx) {
+                        painter.rect_filled(rect, 0, theme::orange().gamma_multiply(0.16));
+                    } else if response.hovered() {
                         painter.rect_filled(rect, 0, theme::bg_hover());
                     }
                     let gutter_rect = egui::Rect::from_min_size(
@@ -658,11 +1046,17 @@ fn render_virtualized_text_preview(
                         line_num_font.clone(),
                         theme::text_muted(),
                     );
-                    painter.text(
-                        egui::pos2(gutter_rect.right() + 10.0, rect.center().y),
-                        Align2::LEFT_CENTER,
-                        display_line,
+                    let job = files::highlight::highlight_line(
+                        &display_line,
+                        lang,
                         mono_font.clone(),
+                        search_query,
+                    );
+                    let galley = ui.fonts_mut(|f| f.layout_job(job));
+                    let text_y = rect.center().y - galley.size().y * 0.5;
+                    painter.galley(
+                        egui::pos2(gutter_rect.right() + 10.0, text_y),
+                        galley,
                         theme::text_primary(),
                     );
                 }

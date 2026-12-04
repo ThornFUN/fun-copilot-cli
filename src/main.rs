@@ -8,7 +8,32 @@ mod ui;
 
 use app::AgentConsoleApp;
 
+fn cleanup_stale_clipboard_images() {
+    let temp_dir = std::env::temp_dir();
+    let max_age = std::time::Duration::from_secs(24 * 60 * 60);
+    let now = std::time::SystemTime::now();
+    let Ok(entries) = std::fs::read_dir(&temp_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("copilot-paste-") || !name.ends_with(".png") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata()
+            && let Ok(modified) = meta.modified()
+            && now.duration_since(modified).unwrap_or_default() > max_age
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 fn main() -> eframe::Result {
+    cleanup_stale_clipboard_images();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1360.0, 860.0])

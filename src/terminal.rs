@@ -236,6 +236,9 @@ impl TerminalSession {
     }
 
     pub fn send(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if self.parser.screen().scrollback() > 0 {
+            self.parser.screen_mut().set_scrollback(0);
+        }
         let now = Instant::now();
         if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
             self.last_submit_at = Some(now);
@@ -248,6 +251,142 @@ impl TerminalSession {
             .write_all(bytes)
             .and_then(|_| self.writer.flush())
             .map_err(|error| format!("向 Shell 写入失败：{error}"))
+    }
+
+    pub fn scrollback_offset(&self) -> usize {
+        self.parser.screen().scrollback()
+    }
+
+    pub fn scroll_lines(&mut self, delta: isize) {
+        let current = self.parser.screen().scrollback() as isize;
+        let next = (current + delta).clamp(0, 2_000) as usize;
+        self.parser.screen_mut().set_scrollback(next);
+    }
+
+    pub fn reset_scrollback(&mut self) {
+        self.parser.screen_mut().set_scrollback(0);
+    }
+
+    pub fn row_text(&self, row: u16) -> String {
+        let screen = self.parser.screen();
+        let cols = self.size.0;
+        let mut out = String::with_capacity(cols as usize);
+        for col in 0..cols {
+            let Some(cell) = screen.cell(row, col) else {
+                break;
+            };
+            if cell.is_wide_continuation() {
+                continue;
+            }
+            if cell.has_contents() {
+                out.push_str(cell.contents());
+            } else {
+                out.push(' ');
+            }
+        }
+        out
+    }
+
+    /// Finds case-insensitive matches on the currently visible screen rows.
+    /// Returns `(row, start_col, end_col_exclusive)` in 0-based grid columns.
+    pub fn search_visible_matches(&self, query: &str) -> Vec<(u16, u16, u16)> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let q_lower = q.to_lowercase();
+        let screen = self.parser.screen();
+        let cols = self.size.0;
+        let rows = self.size.1;
+        let mut matches = Vec::new();
+
+        for row in 0..rows {
+            // Map each byte offset in the row string to its grid column.
+            let mut row_str = String::with_capacity(cols as usize);
+            let mut col_for_char: Vec<(u16, u16)> = Vec::with_capacity(cols as usize);
+            for col in 0..cols {
+                let Some(cell) = screen.cell(row, col) else {
+                    break;
+                };
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+                let span = if cell.is_wide() { 2 } else { 1 };
+                let s = if cell.has_contents() {
+                    cell.contents()
+                } else {
+                    " "
+                };
+                for ch in s.chars() {
+                    row_str.push(ch);
+                    col_for_char.push((col, col.saturating_add(span)));
+                }
+            }
+            let row_lower = row_str.to_lowercase();
+            let row_chars: Vec<char> = row_lower.chars().collect();
+            let q_chars: Vec<char> = q_lower.chars().collect();
+            if q_chars.is_empty() || q_chars.len() > row_chars.len() {
+                continue;
+            }
+            let mut i = 0;
+            while i + q_chars.len() <= row_chars.len() {
+                if row_chars[i..i + q_chars.len()] == q_chars[..] {
+                    if let (Some(&(start_col, _)), Some(&(_, end_col))) =
+                        (col_for_char.get(i), col_for_char.get(i + q_chars.len() - 1))
+                    {
+                        matches.push((row, start_col, end_col.min(cols)));
+                    }
+                    i += q_chars.len();
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        matches
+    }
+
+    /// Scans scrollback offsets for a match when cycling past the current screen.
+    /// `older = true` searches further back in history (larger scrollback offset);
+    /// `older = false` searches toward live output (smaller scrollback offset).
+    pub fn scroll_to_next_match(&mut self, query: &str, older: bool) -> bool {
+        let q = query.trim();
+        if q.is_empty() {
+            return false;
+        }
+        let current = self.parser.screen().scrollback();
+        let step = (self.size.1 / 2).max(1) as usize;
+        if older {
+            let mut offset = current.saturating_add(step);
+            while offset <= 2_000 {
+                self.parser.screen_mut().set_scrollback(offset);
+                let actual = self.parser.screen().scrollback();
+                if actual == current || actual < offset && offset > step {
+                    // Reached top of scrollback buffer; still check once
+                    let found = !self.search_visible_matches(q).is_empty();
+                    if found {
+                        return true;
+                    }
+                    break;
+                }
+                if !self.search_visible_matches(q).is_empty() {
+                    return true;
+                }
+                offset = offset.saturating_add(step);
+            }
+            self.parser.screen_mut().set_scrollback(current);
+            false
+        } else {
+            let mut offset = current;
+            while offset > 0 {
+                offset = offset.saturating_sub(step);
+                self.parser.screen_mut().set_scrollback(offset);
+                if !self.search_visible_matches(q).is_empty() {
+                    return true;
+                }
+            }
+            self.parser.screen_mut().set_scrollback(current);
+            false
+        }
     }
 
     pub fn cols(&self) -> u16 {
