@@ -16,6 +16,7 @@ pub struct TerminalSession {
     child: Box<dyn Child + Send>,
     reader: Receiver<Vec<u8>>,
     parser: vt100::Parser,
+    query_tail: Vec<u8>,
     size: (u16, u16),
     started_at: Instant,
     last_submit_at: Option<Instant>,
@@ -45,6 +46,10 @@ impl TerminalSession {
         }
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
+        command.env("COLORFGBG", "15;0");
+        if std::env::var_os("LANG").is_none() {
+            command.env("LANG", "zh_CN.UTF-8");
+        }
         let child = pair
             .slave
             .spawn_command(command)
@@ -87,6 +92,7 @@ impl TerminalSession {
                 NonZeroU16::new(size.cols).expect("PTY columns are non-zero"),
                 2_000,
             ),
+            query_tail: Vec::new(),
             size: (size.cols, size.rows),
             started_at: Instant::now(),
             last_submit_at: None,
@@ -109,10 +115,23 @@ impl TerminalSession {
     }
 
     pub fn poll(&mut self) -> Result<bool, String> {
+        const MAX_POLL_BYTES_PER_FRAME: usize = 256 * 1024;
         let mut bytes_received = 0usize;
-        while let Ok(bytes) = self.reader.try_recv() {
+        while bytes_received < MAX_POLL_BYTES_PER_FRAME {
+            let Ok(bytes) = self.reader.try_recv() else {
+                break;
+            };
             bytes_received += bytes.len();
             self.parser.process(&bytes);
+            let cursor_pos = self.parser.screen().cursor_position();
+            let replies =
+                extract_terminal_query_responses(&bytes, &mut self.query_tail, cursor_pos);
+            if !replies.is_empty() {
+                for reply in replies {
+                    let _ = self.writer.write_all(&reply);
+                }
+                let _ = self.writer.flush();
+            }
         }
         let received = bytes_received > 0;
 
@@ -277,10 +296,21 @@ pub fn build_copilot_launch_command(mode: SessionMode, initial_prompt: Option<&s
     if mode.allow_all {
         parts.push("--allow-all".to_string());
     }
-    if let Some(prompt) = initial_prompt.map(str::trim).filter(|s| !s.is_empty()) {
-        let escaped = prompt.replace('\'', "'\\''");
-        parts.push("-i".to_string());
-        parts.push(format!("'{escaped}'"));
+    if let Some(prompt) = initial_prompt {
+        let sanitized: String = prompt
+            .chars()
+            .filter_map(|c| match c {
+                '\r' | '\n' | '\t' => Some(' '),
+                c if c.is_control() => None,
+                c => Some(c),
+            })
+            .collect();
+        let trimmed = sanitized.trim();
+        if !trimmed.is_empty() {
+            let escaped = trimmed.replace('\'', "'\\''");
+            parts.push("-i".to_string());
+            parts.push(format!("'{escaped}'"));
+        }
     }
     parts.join(" ")
 }
@@ -452,22 +482,25 @@ pub fn build_selection_delete_bytes(
     Some(bytes)
 }
 
-fn char_display_width(ch: char) -> usize {
+pub fn char_display_width(ch: char) -> usize {
     let cp = ch as u32;
-    if (0x1100..=0x115F).contains(&cp)
-        || (0x2E80..=0xA4CF).contains(&cp)
-        || (0xAC00..=0xD7A3).contains(&cp)
-        || (0xF900..=0xFAFF).contains(&cp)
-        || (0xFE10..=0xFE19).contains(&cp)
-        || (0xFE30..=0xFE6F).contains(&cp)
-        || (0xFF00..=0xFF60).contains(&cp)
-        || (0xFFE0..=0xFFE6).contains(&cp)
-        || (0x20000..=0x2FFFD).contains(&cp)
-    {
-        2
-    } else {
-        1
-    }
+    let is_wide = matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3041..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x2FFFD
+            | 0x30000..=0x3FFFD
+    );
+    if is_wide { 2 } else { 1 }
 }
 
 pub fn encode_mouse_event(
@@ -540,6 +573,79 @@ pub fn terminal_cell_style(
     }
 }
 
+fn extract_terminal_query_responses(
+    chunk: &[u8],
+    tail: &mut Vec<u8>,
+    cursor_pos: (u16, u16),
+) -> Vec<Vec<u8>> {
+    const OSC_10_BEL: &[u8] = b"\x1b]10;?\x07";
+    const OSC_10_ST: &[u8] = b"\x1b]10;?\x1b\\";
+    const OSC_11_BEL: &[u8] = b"\x1b]11;?\x07";
+    const OSC_11_ST: &[u8] = b"\x1b]11;?\x1b\\";
+    const DA1_SHORT: &[u8] = b"\x1b[c";
+    const DA1_ZERO: &[u8] = b"\x1b[0c";
+    const DSR_CURSOR: &[u8] = b"\x1b[6n";
+
+    const QUERIES: [&[u8]; 7] = [
+        OSC_10_ST,
+        OSC_10_BEL,
+        OSC_11_ST,
+        OSC_11_BEL,
+        DA1_ZERO,
+        DA1_SHORT,
+        DSR_CURSOR,
+    ];
+
+    let mut buf = Vec::with_capacity(tail.len() + chunk.len());
+    buf.extend_from_slice(tail);
+    buf.extend_from_slice(chunk);
+    tail.clear();
+
+    let mut replies = Vec::new();
+    let mut i = 0;
+    while i < buf.len() {
+        if buf[i] != 0x1b {
+            i += 1;
+            continue;
+        }
+        let rest = &buf[i..];
+        if rest.starts_with(OSC_10_ST) {
+            replies.push(b"\x1b]10;rgb:e8e8/eaea/eded\x1b\\".to_vec());
+            i += OSC_10_ST.len();
+        } else if rest.starts_with(OSC_10_BEL) {
+            replies.push(b"\x1b]10;rgb:e8e8/eaea/eded\x1b\\".to_vec());
+            i += OSC_10_BEL.len();
+        } else if rest.starts_with(OSC_11_ST) {
+            replies.push(b"\x1b]11;rgb:0c0c/0d0d/0f0f\x1b\\".to_vec());
+            i += OSC_11_ST.len();
+        } else if rest.starts_with(OSC_11_BEL) {
+            replies.push(b"\x1b]11;rgb:0c0c/0d0d/0f0f\x1b\\".to_vec());
+            i += OSC_11_BEL.len();
+        } else if rest.starts_with(DA1_ZERO) {
+            replies.push(b"\x1b[?62;22c".to_vec());
+            i += DA1_ZERO.len();
+        } else if rest.starts_with(DA1_SHORT) {
+            replies.push(b"\x1b[?62;22c".to_vec());
+            i += DA1_SHORT.len();
+        } else if rest.starts_with(DSR_CURSOR) {
+            let row = u32::from(cursor_pos.0) + 1;
+            let col = u32::from(cursor_pos.1) + 1;
+            replies.push(format!("\x1b[{row};{col}R").into_bytes());
+            i += DSR_CURSOR.len();
+        } else if QUERIES
+            .iter()
+            .any(|pattern| rest.len() < pattern.len() && pattern.starts_with(rest))
+        {
+            tail.extend_from_slice(rest);
+            break;
+        } else {
+            i += 1;
+        }
+    }
+
+    replies
+}
+
 fn terminal_color(color: vt100::Color, default: Color32) -> Color32 {
     match color {
         vt100::Color::Default => default,
@@ -595,7 +701,8 @@ mod tests {
 
     use super::{
         TerminalSession, build_copilot_launch_command, build_selection_delete_bytes,
-        encode_mouse_event, terminal_cell_style, terminal_key_bytes,
+        encode_mouse_event, extract_terminal_query_responses, terminal_cell_style,
+        terminal_key_bytes,
     };
     use crate::model::SessionMode;
 
@@ -618,6 +725,12 @@ mod tests {
             None,
         );
         assert_eq!(manual, "copilot");
+
+        let sanitized = build_copilot_launch_command(
+            SessionMode::default(),
+            Some("line1\r\nline2\x03\x1b[31m"),
+        );
+        assert_eq!(sanitized, "copilot --autopilot --allow-all -i 'line1  line2[31m'");
     }
 
     #[test]
@@ -654,6 +767,29 @@ mod tests {
 
         assert_eq!(style.foreground, Color32::BLACK);
         assert_eq!(style.background, Color32::WHITE);
+    }
+
+    #[test]
+    fn responds_to_osc_color_da1_and_dsr_queries_across_chunks() {
+        let mut tail = Vec::new();
+        let replies = extract_terminal_query_responses(
+            b"\x1b]10;?\x07\x1b]11;?\x1b\\\x1b[c\x1b[6",
+            &mut tail,
+            (4, 9),
+        );
+        assert_eq!(
+            replies,
+            vec![
+                b"\x1b]10;rgb:e8e8/eaea/eded\x1b\\".to_vec(),
+                b"\x1b]11;rgb:0c0c/0d0d/0f0f\x1b\\".to_vec(),
+                b"\x1b[?62;22c".to_vec(),
+            ]
+        );
+        assert_eq!(tail, b"\x1b[6");
+
+        let replies2 = extract_terminal_query_responses(b"n", &mut tail, (4, 9));
+        assert_eq!(replies2, vec![b"\x1b[5;10R".to_vec()]);
+        assert!(tail.is_empty());
     }
 
     #[test]

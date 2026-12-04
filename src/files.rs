@@ -1,6 +1,6 @@
-use std::collections::HashMap;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::path::{Component, Path, PathBuf};
 
 use egui::{Color32, ColorImage, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 use pulldown_cmark::{Event, HeadingLevel, Parser, Tag, TagEnd};
@@ -84,10 +84,43 @@ impl ProjectFilesCache {
     }
 
     pub fn refresh(&mut self) {
+        let mut expanded = HashSet::new();
+        fn collect_expanded(nodes: &[FileTreeNode], out: &mut HashSet<PathBuf>) {
+            for node in nodes {
+                if node.is_dir && !node.collapsed {
+                    out.insert(node.path.clone());
+                    collect_expanded(&node.children, out);
+                }
+            }
+        }
+        collect_expanded(&self.nodes, &mut expanded);
+
         self.git_status = git::working_tree_status(&self.root_dir);
         match load_tree_level(&self.root_dir, &self.root_dir, &self.git_status) {
-            Ok(nodes) => {
+            Ok(mut nodes) => {
+                fn restore_expanded(
+                    nodes: &mut [FileTreeNode],
+                    expanded: &HashSet<PathBuf>,
+                    root: &Path,
+                    git_status: &HashMap<String, String>,
+                ) {
+                    for node in nodes {
+                        if node.is_dir
+                            && expanded.contains(&node.path)
+                            && let Ok(mut children) = load_tree_level(&node.path, root, git_status)
+                        {
+                            restore_expanded(&mut children, expanded, root, git_status);
+                            node.children = children;
+                            node.loaded = true;
+                            node.collapsed = false;
+                        }
+                    }
+                }
+                if !expanded.is_empty() {
+                    restore_expanded(&mut nodes, &expanded, &self.root_dir, &self.git_status);
+                }
                 self.nodes = nodes;
+                self.sync_open_doc_git_status();
                 self.error = None;
             }
             Err(err) => {
@@ -95,6 +128,39 @@ impl ProjectFilesCache {
                 self.error = Some(err);
             }
         }
+    }
+
+    fn sync_open_doc_git_status(&mut self) {
+        for doc in &mut self.open_docs {
+            let rel = doc
+                .path
+                .strip_prefix(&self.root_dir)
+                .ok()
+                .map(|p| p.to_string_lossy().replace('\\', "/"));
+            doc.git_status = rel.and_then(|r| self.git_status.get(&r).cloned());
+        }
+    }
+
+    fn sync_git_status_badges(&mut self) {
+        fn update_nodes(
+            nodes: &mut [FileTreeNode],
+            root: &Path,
+            git_status: &HashMap<String, String>,
+        ) {
+            for node in nodes {
+                let rel = node
+                    .path
+                    .strip_prefix(root)
+                    .ok()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"));
+                node.git_status = rel.and_then(|r| git_status.get(&r).cloned());
+                if node.is_dir && !node.children.is_empty() {
+                    update_nodes(&mut node.children, root, git_status);
+                }
+            }
+        }
+        update_nodes(&mut self.nodes, &self.root_dir, &self.git_status);
+        self.sync_open_doc_git_status();
     }
 
     pub fn collapse_all(&mut self) {
@@ -183,6 +249,7 @@ impl ProjectFilesCache {
                 Ok(()) => {
                     self.error = None;
                     self.git_status = git::working_tree_status(&root_dir);
+                    self.sync_git_status_badges();
                 }
                 Err(err) => self.error = Some(err),
             }
@@ -202,6 +269,71 @@ impl ProjectFilesCache {
         }
         None
     }
+}
+
+pub fn validate_new_file_relative_path(relative_path: &str) -> Result<PathBuf, String> {
+    let clean = relative_path.trim();
+    if clean.is_empty() || clean.ends_with('/') || clean.ends_with('\\') {
+        return Err("请输入有效的相对文件路径".to_string());
+    }
+
+    let mut normalized = PathBuf::new();
+    for component in Path::new(clean).components() {
+        match component {
+            Component::Normal(part) => normalized.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("仅允许在当前项目目录内创建相对路径文件".to_string());
+            }
+        }
+    }
+
+    if normalized.as_os_str().is_empty() {
+        return Err("请输入有效的相对文件路径".to_string());
+    }
+
+    Ok(normalized)
+}
+
+pub fn create_new_file(root: &Path, relative_path: &str) -> Result<PathBuf, String> {
+    let normalized = validate_new_file_relative_path(relative_path)?;
+    let canonical_root =
+        fs::canonicalize(root).map_err(|error| format!("解析项目根目录失败：{error}"))?;
+    let canonical_target = canonical_root.join(&normalized);
+
+    for ancestor in canonical_target.ancestors() {
+        if ancestor.exists() {
+            let resolved =
+                fs::canonicalize(ancestor).map_err(|error| format!("校验路径失败：{error}"))?;
+            if !resolved.starts_with(&canonical_root) {
+                return Err("目标路径超出了项目根目录范围".to_string());
+            }
+            break;
+        }
+    }
+
+    if let Some(parent) = canonical_target.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("创建父目录失败：{error}"))?;
+        let resolved_parent =
+            fs::canonicalize(parent).map_err(|error| format!("校验父目录失败：{error}"))?;
+        if !resolved_parent.starts_with(&canonical_root) {
+            return Err("目标路径超出了项目根目录范围".to_string());
+        }
+    }
+
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&canonical_target)
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                "文件已存在，未覆盖".to_string()
+            } else {
+                format!("创建文件失败：{error}")
+            }
+        })?;
+
+    Ok(root.join(&normalized))
 }
 
 pub fn load_tree_level(
@@ -562,5 +694,47 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "# Hello\nWorld");
 
         let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn validates_new_file_relative_paths_and_blocks_escape_or_overwrite() {
+        assert!(super::validate_new_file_relative_path("").is_err());
+        assert!(super::validate_new_file_relative_path("/etc/passwd").is_err());
+        assert!(super::validate_new_file_relative_path("../escape.txt").is_err());
+        assert!(super::validate_new_file_relative_path("docs/../../escape.txt").is_err());
+        assert!(super::validate_new_file_relative_path("docs/").is_err());
+        assert!(super::validate_new_file_relative_path("docs/foo..bar.txt").is_ok());
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("fun-copilot-cli-newfile-{unique}"));
+        std::fs::create_dir_all(&root).expect("temp root should be created");
+
+        let created = super::create_new_file(&root, "nested/note.md").expect("create should work");
+        assert!(created.exists());
+        std::fs::write(&created, "keep me").expect("seed content");
+
+        // Must never silently overwrite an existing file
+        let err = super::create_new_file(&root, "nested/note.md").unwrap_err();
+        assert!(err.contains("已存在"));
+        assert_eq!(std::fs::read_to_string(&created).unwrap(), "keep me");
+
+        // Refresh must preserve expanded directories
+        let mut cache = super::ProjectFilesCache::load(&root);
+        let nested_dir = root.join("nested");
+        cache.toggle_dir(&nested_dir);
+        assert!(cache.nodes.iter().any(|n| n.path == nested_dir && !n.collapsed));
+        cache.refresh();
+        let nested_node = cache
+            .nodes
+            .iter()
+            .find(|n| n.path == nested_dir)
+            .expect("nested dir should exist after refresh");
+        assert!(!nested_node.collapsed);
+        assert!(nested_node.loaded);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

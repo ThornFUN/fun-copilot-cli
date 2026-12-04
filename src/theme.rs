@@ -287,6 +287,7 @@ pub enum Icon {
     Play,
     Stop,
     Clear,
+    SidebarToggle,
 }
 
 pub fn icon_button(ui: &mut Ui, icon: Icon, tooltip: &str, size: f32) -> bool {
@@ -521,6 +522,15 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             painter.line_segment([c + egui::vec2(-5.0, 3.5), c + egui::vec2(0.5, 3.5)], stroke);
             painter.line_segment([c + egui::vec2(2.0, 1.5), c + egui::vec2(5.5, 5.0)], stroke);
             painter.line_segment([c + egui::vec2(5.5, 1.5), c + egui::vec2(2.0, 5.0)], stroke);
+        }
+        Icon::SidebarToggle => {
+            let box_rect = Rect::from_center_size(c, egui::vec2(11.5, 9.5));
+            painter.rect_stroke(box_rect, CornerRadius::same(2), stroke, StrokeKind::Inside);
+            let div_x = box_rect.min.x + 3.8;
+            painter.line_segment(
+                [egui::pos2(div_x, box_rect.min.y + 0.5), egui::pos2(div_x, box_rect.max.y - 0.5)],
+                stroke,
+            );
         }
     }
 }

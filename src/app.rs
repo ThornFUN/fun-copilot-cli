@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -11,7 +10,7 @@ use egui::{
 use crate::files::ProjectFilesCache;
 use crate::git::ProjectGitCache;
 use crate::model::{
-    ActiveView, Project, Session, SessionMode, WorkspaceState, WorkspaceStore,
+    ActiveView, PanelLayout, Project, Session, SessionMode, WorkspaceState, WorkspaceStore,
 };
 use crate::terminal::TerminalSession;
 use crate::theme::{self, Icon};
@@ -28,6 +27,7 @@ pub struct AgentConsoleApp {
     modal: ModalState,
     terminal_errors: HashMap<(usize, usize), String>,
     terminal_focused: bool,
+    layout_dirty: bool,
     git_caches: HashMap<PathBuf, ProjectGitCache>,
     files_caches: HashMap<PathBuf, ProjectFilesCache>,
 }
@@ -53,6 +53,7 @@ impl AgentConsoleApp {
             modal: ModalState::None,
             terminal_errors: HashMap::new(),
             terminal_focused: true,
+            layout_dirty: false,
             git_caches: HashMap::new(),
             files_caches: HashMap::new(),
         };
@@ -100,9 +101,12 @@ impl AgentConsoleApp {
             self.ensure_terminal_spawned(project_idx, s_idx, None);
         }
 
-        // Lazy cache & ensure Git / Files caches exist for this project
-        self.ensure_git_cache(&project_dir);
-        self.ensure_files_cache(&project_dir);
+        // Ensure only the currently active view's cache is initialized (keep Git/Files lazy)
+        match self.state.active_view {
+            ActiveView::Git => self.ensure_git_cache(&project_dir),
+            ActiveView::Files => self.ensure_files_cache(&project_dir),
+            ActiveView::Terminal => {}
+        }
 
         self.save_workspace();
     }
@@ -215,20 +219,22 @@ impl AgentConsoleApp {
                     }
                 }
                 SidebarAction::DeleteProject(project_idx) => {
-                    if project_idx < self.state.projects.len() {
-                        let removed = self.state.projects.remove(project_idx);
-                        self.git_caches.remove(&removed.dir);
-                        self.files_caches.remove(&removed.dir);
+                    if let Some(removed) = self.state.remove_project(project_idx) {
+                        let still_referenced = self
+                            .state
+                            .projects
+                            .iter()
+                            .any(|project| project.dir == removed.dir);
+                        if !still_referenced {
+                            self.git_caches.remove(&removed.dir);
+                            self.files_caches.remove(&removed.dir);
+                        }
                         self.terminal_errors.clear();
 
                         if self.state.projects.is_empty() {
-                            self.state.active_project = 0;
                             self.save_workspace();
                         } else {
-                            let next_idx = self
-                                .state
-                                .active_project
-                                .min(self.state.projects.len().saturating_sub(1));
+                            let next_idx = self.state.active_project;
                             self.set_active_project(next_idx, None);
                         }
                     }
@@ -256,15 +262,9 @@ impl AgentConsoleApp {
                     session_idx,
                 } => {
                     if let Some(project) = self.state.projects.get_mut(project_idx)
-                        && session_idx < project.sessions.len()
+                        && project.remove_session(session_idx).is_some()
                     {
-                        project.sessions.remove(session_idx);
                         self.terminal_errors.clear();
-                        if project.sessions.is_empty() {
-                            project.active_session = 0;
-                        } else if project.active_session >= project.sessions.len() {
-                            project.active_session = project.sessions.len() - 1;
-                        }
                         if project_idx == self.state.active_project {
                             let next_sess = project.active_session;
                             self.set_active_project(project_idx, Some(next_sess));
@@ -357,8 +357,11 @@ impl AgentConsoleApp {
                     };
                     self.ensure_terminal_spawned(project_idx, new_sess_idx, prompt_opt);
                     let dir = self.state.projects[project_idx].dir.clone();
-                    self.ensure_git_cache(&dir);
-                    self.ensure_files_cache(&dir);
+                    match self.state.active_view {
+                        ActiveView::Git => self.ensure_git_cache(&dir),
+                        ActiveView::Files => self.ensure_files_cache(&dir),
+                        ActiveView::Terminal => {}
+                    }
                     self.save_workspace();
                 }
             }
@@ -390,15 +393,18 @@ impl AgentConsoleApp {
                     .get(self.state.active_project)
                     .map(|p| p.dir.clone())
                 {
-                    let target = dir.join(&relative_path);
-                    if let Some(parent) = target.parent() {
-                        let _ = fs::create_dir_all(parent);
-                    }
-                    if fs::write(&target, "").is_ok() {
-                        self.ensure_files_cache(&dir);
-                        if let Some(cache) = self.files_caches.get_mut(&dir) {
-                            cache.refresh();
-                            cache.open_file(&target);
+                    self.ensure_files_cache(&dir);
+                    match crate::files::create_new_file(&dir, &relative_path) {
+                        Ok(target) => {
+                            if let Some(cache) = self.files_caches.get_mut(&dir) {
+                                cache.refresh();
+                                cache.open_file(&target);
+                            }
+                        }
+                        Err(msg) => {
+                            if let Some(cache) = self.files_caches.get_mut(&dir) {
+                                cache.error = Some(msg);
+                            }
                         }
                     }
                 }
@@ -473,6 +479,11 @@ impl AgentConsoleApp {
         }
     }
 
+    fn toggle_sidebar(&mut self) {
+        self.state.layout.sidebar_collapsed = !self.state.layout.sidebar_collapsed;
+        self.save_workspace();
+    }
+
     /// Single-row unified top toolbar: view tabs on the left + active view controls/icons on the right.
     fn render_unified_toolbar(&mut self, ui: &mut Ui) {
         let active_proj_idx = self.state.active_project;
@@ -496,6 +507,7 @@ impl AgentConsoleApp {
             }
         }
 
+        let mut toggle_sidebar_clicked = false;
         let mut switch_to = None;
         let mut term_action = None;
         let mut files_action = None;
@@ -505,6 +517,35 @@ impl AgentConsoleApp {
             .inner_margin(Margin::symmetric(12, 7))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    let collapsed = self.state.layout.sidebar_collapsed;
+                    let tooltip = if cfg!(target_os = "macos") {
+                        if collapsed {
+                            "展开导航栏 (⌘B)"
+                        } else {
+                            "折叠导航栏 (⌘B)"
+                        }
+                    } else if collapsed {
+                        "展开导航栏 (Ctrl+Shift+B)"
+                    } else {
+                        "折叠导航栏 (Ctrl+Shift+B)"
+                    };
+                    if theme::toolbar_icon_button_accent(
+                        ui,
+                        Icon::SidebarToggle,
+                        tooltip,
+                        collapsed,
+                    ) {
+                        toggle_sidebar_clicked = true;
+                    }
+                    ui.add_space(4.0);
+                    let (sep_rect, _) =
+                        ui.allocate_exact_size(vec2(1.0, 16.0), Sense::hover());
+                    ui.painter().line_segment(
+                        [sep_rect.center_top(), sep_rect.center_bottom()],
+                        Stroke::new(1.0, theme::BORDER_STRONG),
+                    );
+                    ui.add_space(6.0);
+
                     let tabs = [
                         (ActiveView::Terminal, Icon::Terminal, "Terminal"),
                         (ActiveView::Git, Icon::GitBranch, "Git"),
@@ -575,6 +616,9 @@ impl AgentConsoleApp {
             Stroke::new(1.0, theme::BORDER),
         );
 
+        if toggle_sidebar_clicked {
+            self.toggle_sidebar();
+        }
         if let Some(view) = switch_to {
             self.switch_view(view);
         }
@@ -671,7 +715,7 @@ impl AgentConsoleApp {
                                     );
                                 }
                                 if layout_changed {
-                                    self.save_workspace();
+                                    self.layout_dirty = true;
                                 }
                             } else {
                                 empty_project_placeholder(ui);
@@ -691,7 +735,7 @@ impl AgentConsoleApp {
                                     );
                                 }
                                 if layout_changed {
-                                    self.save_workspace();
+                                    self.layout_dirty = true;
                                 }
                             } else {
                                 empty_project_placeholder(ui);
@@ -708,16 +752,39 @@ impl eframe::App for AgentConsoleApp {
         let ctx = ui.ctx().clone();
 
         // Drain PTY output for all active terminals so screen & status stay live
+        let mut any_pty_output = false;
+        let mut any_processing = false;
         for project in &mut self.state.projects {
             for session in &mut project.sessions {
-                if let Some(term) = session.terminal.as_mut() {
-                    let _ = term.poll();
+                if let Some(term) = session.terminal.as_mut()
+                    && term.poll().unwrap_or(false)
+                {
+                    any_pty_output = true;
+                }
+                if matches!(
+                    session.effective_status(),
+                    crate::model::SessionStatus::Processing { .. }
+                ) {
+                    any_processing = true;
                 }
             }
         }
 
-        // Periodic refresh for live PTY output & status indicators
-        ctx.request_repaint_after(Duration::from_millis(60));
+        // Persist layout changes once the user releases pointer drag instead of every frame
+        if self.layout_dirty && !ctx.input(|i| i.pointer.any_down()) {
+            self.layout_dirty = false;
+            self.save_workspace();
+        }
+
+        // Adaptive repaint cadence: immediate on active PTY output, 60ms while processing, 250ms when idle
+        let repaint_interval = if any_pty_output {
+            Duration::from_millis(16)
+        } else if any_processing {
+            Duration::from_millis(60)
+        } else {
+            Duration::from_millis(250)
+        };
+        ctx.request_repaint_after(repaint_interval);
 
         // Modal overlay
         let backdrop_id = ui.scope_id().with("modal-backdrop");
@@ -725,6 +792,21 @@ impl eframe::App for AgentConsoleApp {
             modals::render_modals(&ctx, backdrop_id, &mut self.modal, &self.state.projects)
         {
             self.handle_modal_action(action);
+        }
+
+        // Toggle sidebar shortcut: Cmd+B on macOS, Ctrl+Shift+B elsewhere (avoids hijacking tmux Ctrl+B)
+        if matches!(self.modal, ModalState::None) {
+            let toggle_shortcut = ctx.input(|i| {
+                let pressed_b = i.key_pressed(egui::Key::B);
+                if cfg!(target_os = "macos") {
+                    pressed_b && i.modifiers.mac_cmd && !i.modifiers.ctrl && !i.modifiers.alt
+                } else {
+                    pressed_b && i.modifiers.ctrl && i.modifiers.shift && !i.modifiers.alt
+                }
+            });
+            if toggle_shortcut {
+                self.toggle_sidebar();
+            }
         }
 
         // Main outer canvas with macOS titlebar safe-area inset at top so traffic lights never overlap cards
@@ -744,45 +826,65 @@ impl eframe::App for AgentConsoleApp {
             .show(ui, |ui| {
                 let total_width = ui.available_width();
                 let total_height = ui.available_height();
-                let gap = 10.0;
-                let sidebar_w = self
-                    .state
-                    .layout
-                    .sidebar_width
-                    .clamp(theme::SIDEBAR_MIN_WIDTH, 420.0)
-                    .min((total_width - 360.0).max(theme::SIDEBAR_MIN_WIDTH));
-                let main_w = (total_width - sidebar_w - gap).max(200.0);
 
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-
-                    let sidebar_actions = ui
-                        .allocate_ui_with_layout(
-                            vec2(sidebar_w, total_height),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                sidebar::render_sidebar(
-                                    ui,
-                                    &self.state.projects,
-                                    self.state.active_project,
-                                    self.state.active_view,
-                                    &mut self.search_query,
-                                )
-                            },
-                        )
-                        .inner;
-                    self.handle_sidebar_actions(sidebar_actions);
-
-                    ui.add_space(gap);
-
+                if self.state.layout.sidebar_collapsed {
                     ui.allocate_ui_with_layout(
-                        vec2(main_w, total_height),
+                        vec2(total_width, total_height),
                         Layout::top_down(Align::Min),
                         |ui| {
                             self.render_main_card(ui);
                         },
                     );
-                });
+                } else {
+                    let splitter_w = theme::SPLITTER_WIDTH;
+                    let max_sidebar_w = PanelLayout::SIDEBAR_MAX
+                        .min((total_width - 360.0).max(PanelLayout::SIDEBAR_MIN));
+                    let sidebar_w = self
+                        .state
+                        .layout
+                        .sidebar_width
+                        .clamp(PanelLayout::SIDEBAR_MIN, max_sidebar_w);
+                    let main_w = (total_width - sidebar_w - splitter_w).max(200.0);
+
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+
+                        let sidebar_actions = ui
+                            .allocate_ui_with_layout(
+                                vec2(sidebar_w, total_height),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    sidebar::render_sidebar(
+                                        ui,
+                                        &self.state.projects,
+                                        self.state.active_project,
+                                        self.state.active_view,
+                                        &mut self.search_query,
+                                    )
+                                },
+                            )
+                            .inner;
+                        self.handle_sidebar_actions(sidebar_actions);
+
+                        if theme::vertical_splitter(
+                            ui,
+                            "sidebar-main-splitter",
+                            &mut self.state.layout.sidebar_width,
+                            PanelLayout::SIDEBAR_MIN,
+                            max_sidebar_w,
+                        ) {
+                            self.layout_dirty = true;
+                        }
+
+                        ui.allocate_ui_with_layout(
+                            vec2(main_w, total_height),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                self.render_main_card(ui);
+                            },
+                        );
+                    });
+                }
             });
     }
 }

@@ -111,11 +111,17 @@ impl Project {
     pub fn reorder_session(&mut self, from: usize, insert_at: usize) -> bool {
         reorder_vec_preserving_active(&mut self.sessions, &mut self.active_session, from, insert_at)
     }
+
+    pub fn remove_session(&mut self, index: usize) -> Option<Session> {
+        remove_vec_preserving_active(&mut self.sessions, &mut self.active_session, index)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct PanelLayout {
     pub sidebar_width: f32,
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
     pub git_refs_width: f32,
     pub git_commits_width: f32,
     pub files_tree_width: f32,
@@ -125,6 +131,7 @@ impl Default for PanelLayout {
     fn default() -> Self {
         Self {
             sidebar_width: 312.0,
+            sidebar_collapsed: false,
             git_refs_width: 220.0,
             git_commits_width: 360.0,
             files_tree_width: 280.0,
@@ -184,6 +191,29 @@ impl WorkspaceState {
     pub fn reorder_project(&mut self, from: usize, insert_at: usize) -> bool {
         reorder_vec_preserving_active(&mut self.projects, &mut self.active_project, from, insert_at)
     }
+
+    pub fn remove_project(&mut self, index: usize) -> Option<Project> {
+        remove_vec_preserving_active(&mut self.projects, &mut self.active_project, index)
+    }
+}
+
+fn remove_vec_preserving_active<T>(
+    items: &mut Vec<T>,
+    active: &mut usize,
+    index: usize,
+) -> Option<T> {
+    if index >= items.len() {
+        return None;
+    }
+    let removed = items.remove(index);
+    if items.is_empty() {
+        *active = 0;
+    } else if index < *active {
+        *active -= 1;
+    } else if *active >= items.len() {
+        *active = items.len() - 1;
+    }
+    Some(removed)
 }
 
 fn reorder_vec_preserving_active<T>(
@@ -301,15 +331,21 @@ pub fn summarize_title(input: &str) -> String {
 }
 
 pub fn current_time_hm() -> String {
+    if let Ok(output) = std::process::Command::new("date").arg("+%H:%M").output()
+        && output.status.success()
+    {
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if text.len() == 5 && text.as_bytes()[2] == b':' {
+            return text;
+        }
+    }
     use std::time::{SystemTime, UNIX_EPOCH};
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    // Simple UTC+8 offset fallback for metadata display
-    let local_secs = secs + 8 * 3600;
-    let hours = (local_secs / 3600) % 24;
-    let minutes = (local_secs / 60) % 60;
+    let hours = (secs / 3600) % 24;
+    let minutes = (secs / 60) % 60;
     format!("{hours:02}:{minutes:02}")
 }
 
@@ -331,6 +367,7 @@ mod tests {
     fn clamps_panel_layout_to_prd_bounds() {
         let mut layout = PanelLayout {
             sidebar_width: 100.0,
+            sidebar_collapsed: false,
             git_refs_width: 900.0,
             git_commits_width: 50.0,
             files_tree_width: 999.0,
@@ -353,6 +390,7 @@ mod tests {
 
         let mut state = WorkspaceState::default_with_dir(PathBuf::from("/tmp/demo"));
         state.layout.git_refs_width = 250.0;
+        state.layout.sidebar_collapsed = true;
         assert!(state.projects[0].sessions[0].mode == SessionMode::default());
         store.save(&state).expect("save should succeed");
 
@@ -360,6 +398,7 @@ mod tests {
         assert_eq!(loaded.projects.len(), 1);
         assert_eq!(loaded.projects[0].name, "demo");
         assert_eq!(loaded.layout.git_refs_width, 250.0);
+        assert!(loaded.layout.sidebar_collapsed);
 
         let _ = std::fs::remove_file(file);
     }
@@ -404,5 +443,35 @@ mod tests {
         assert_eq!(proj.sessions[1].title, "T1");
         assert_eq!(proj.sessions[2].title, "T2");
         assert_eq!(proj.active_session, 0); // still T3
+    }
+
+    #[test]
+    fn removes_project_and_session_preserving_active_item() {
+        let mut state = WorkspaceState::default_with_dir(PathBuf::from("/tmp/p0"));
+        state.projects.push(Project::new("p1".to_string(), PathBuf::from("/tmp/p1")));
+        state.projects.push(Project::new("p2".to_string(), PathBuf::from("/tmp/p2")));
+        state.active_project = 2; // p2
+
+        // Deleting an earlier project must decrement active_project so p2 stays active
+        let removed = state.remove_project(0).expect("p0 removed");
+        assert_eq!(removed.name, "p0");
+        assert_eq!(state.active_project, 1);
+        assert_eq!(state.projects[state.active_project].name, "p2");
+
+        // Deleting active last project clamps to new last item
+        let removed = state.remove_project(1).expect("p2 removed");
+        assert_eq!(removed.name, "p2");
+        assert_eq!(state.active_project, 0);
+        assert_eq!(state.projects[0].name, "p1");
+
+        let mut proj = Project::new("demo".to_string(), PathBuf::from("/tmp/demo"));
+        proj.sessions.push(Session::new("T1".to_string(), SessionMode::default(), false));
+        proj.sessions.push(Session::new("T2".to_string(), SessionMode::default(), false));
+        proj.sessions.push(Session::new("T3".to_string(), SessionMode::default(), false));
+        proj.active_session = 2; // T3
+
+        proj.remove_session(0).expect("T1 removed");
+        assert_eq!(proj.active_session, 1);
+        assert_eq!(proj.sessions[proj.active_session].title, "T3");
     }
 }

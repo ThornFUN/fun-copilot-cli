@@ -83,6 +83,7 @@ pub struct ProjectGitCache {
     pub collapsed_file_dirs: HashSet<String>,
     pub selected_ref: Option<String>,
     pub query: String,
+    all_commits: Vec<GitCommit>,
     pub commits: Vec<GitCommit>,
     pub selected_commit: Option<String>,
     pub detail: Option<CommitDetail>,
@@ -111,6 +112,7 @@ impl ProjectGitCache {
             Err(err) => {
                 self.repository = None;
                 self.ref_tree.clear();
+                self.all_commits.clear();
                 self.commits.clear();
                 self.selected_commit = None;
                 self.detail = None;
@@ -125,32 +127,57 @@ impl ProjectGitCache {
         let Some(root) = self.repository.as_ref().map(|r| r.root.clone()) else {
             return;
         };
-        match commits(&root, self.selected_ref.as_deref(), &self.query) {
+        match commits(&root, self.selected_ref.as_deref(), "") {
             Ok(list) => {
-                self.commits = list;
+                self.all_commits = list;
                 self.error = None;
-                let keep = self
-                    .selected_commit
-                    .as_ref()
-                    .is_some_and(|h| self.commits.iter().any(|c| &c.hash == h));
-                if !keep {
-                    self.selected_commit = self.commits.first().map(|c| c.hash.clone());
-                }
-                if let Some(hash) = self.selected_commit.clone() {
-                    self.select_commit(&hash);
-                } else {
-                    self.detail = None;
-                    self.selected_file = None;
-                    self.diff.clear();
-                }
+                // Force detail reload on explicit refresh
+                self.detail = None;
+                self.apply_search_filter();
             }
             Err(err) => {
+                self.all_commits.clear();
                 self.commits.clear();
                 self.detail = None;
                 self.selected_file = None;
                 self.diff.clear();
                 self.error = Some(err);
             }
+        }
+    }
+
+    pub fn apply_search_filter(&mut self) {
+        let query = self.query.trim().to_lowercase();
+        self.commits = self
+            .all_commits
+            .iter()
+            .filter(|commit| {
+                query.is_empty()
+                    || commit.hash.to_lowercase().contains(&query)
+                    || commit.author.to_lowercase().contains(&query)
+                    || commit.subject.to_lowercase().contains(&query)
+                    || commit.author_email.to_lowercase().contains(&query)
+            })
+            .take(200)
+            .cloned()
+            .collect();
+
+        let keep = self
+            .selected_commit
+            .as_ref()
+            .is_some_and(|h| self.commits.iter().any(|c| &c.hash == h));
+        if keep && self.detail.is_some() {
+            return;
+        }
+        if !keep {
+            self.selected_commit = self.commits.first().map(|c| c.hash.clone());
+        }
+        if let Some(hash) = self.selected_commit.clone() {
+            self.select_commit(&hash);
+        } else {
+            self.detail = None;
+            self.selected_file = None;
+            self.diff.clear();
         }
     }
 
@@ -226,7 +253,10 @@ pub fn inspect(path: &Path) -> Result<Repository, String> {
 }
 
 pub fn working_tree_status(path: &Path) -> HashMap<String, String> {
-    let Ok(output) = git_output(path, ["status", "--porcelain", "-uall"]) else {
+    let Ok(output) = git_output(
+        path,
+        ["-c", "core.quotepath=false", "status", "--porcelain", "-uall"],
+    ) else {
         return HashMap::new();
     };
     let mut map = HashMap::new();
@@ -256,6 +286,14 @@ pub fn working_tree_status(path: &Path) -> HashMap<String, String> {
     map
 }
 
+pub fn valid_ref(reference: &str) -> bool {
+    !reference.is_empty()
+        && !reference.starts_with('-')
+        && !reference
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+}
+
 pub fn commits(
     path: &Path,
     selected_ref: Option<&str>,
@@ -265,13 +303,17 @@ pub fn commits(
         "log".to_string(),
         "--date=iso-strict".to_string(),
         "--format=%H%x00%P%x00%an%x00%ae%x00%aI%x00%ar%x00%s%x00%D".to_string(),
+        "--max-count=500".to_string(),
     ];
     if let Some(selected_ref) = selected_ref {
+        if !valid_ref(selected_ref) {
+            return Err("无效的分支或引用名".to_string());
+        }
         args.push(selected_ref.to_string());
     } else {
         args.push("--all".to_string());
     }
-    args.push("--max-count=500".to_string());
+    args.push("--".to_string());
 
     let output = git_output_owned(path, &args)?;
     let query = query.trim().to_lowercase();
@@ -856,5 +898,30 @@ mod tests {
             .expect("file diff should be loaded");
         assert!(diff.contains("-before"));
         assert!(diff.contains("+after"));
+
+        // Reject option-like refs to prevent argument injection
+        assert!(commits(&repository.root, Some("--exec=echo"), "").is_err());
+        assert!(!super::valid_ref("-n"));
+        assert!(!super::valid_ref("main --all"));
+        assert!(super::valid_ref("refs/heads/main"));
+
+        // Ensure non-ASCII (CJK) filenames are returned unquoted by working_tree_status
+        fs::write(path.join("中文笔记.md"), "hello\n").expect("cjk file should be written");
+        let status = super::working_tree_status(&repository.root);
+        assert_eq!(status.get("中文笔记.md").map(String::as_str), Some("U"));
+
+        // In-memory search filtering preserves detail when selected commit remains matched
+        let mut cache = super::ProjectGitCache::load_for_dir(&repository.root);
+        assert_eq!(cache.commits.len(), 2);
+        let initial_selected = cache.selected_commit.clone();
+        cache.query = "Update note".to_string();
+        cache.apply_search_filter();
+        assert_eq!(cache.commits.len(), 1);
+        assert_eq!(cache.selected_commit, initial_selected);
+        assert!(cache.detail.is_some());
+        cache.query = "nonexistent-commit-xyz".to_string();
+        cache.apply_search_filter();
+        assert!(cache.commits.is_empty());
+        assert!(cache.detail.is_none());
     }
 }

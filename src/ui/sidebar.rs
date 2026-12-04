@@ -135,6 +135,9 @@ pub fn render_sidebar(
                             .inner_margin(Margin::symmetric(10, 8))
                             .show(ui, |ui| {
                                 let query = search_query.trim().to_lowercase();
+                                if !query.is_empty() {
+                                    active_drag = None;
+                                }
                                 let mut any_visible = false;
 
                                 for (project_idx, project) in projects.iter().enumerate() {
@@ -424,7 +427,7 @@ fn render_project_group(
         theme::TEXT_MUTED,
     );
 
-    if response.drag_started() && !chevron_resp.hovered() {
+    if !force_expand && response.drag_started() && !chevron_resp.hovered() {
         *active_drag = Some(DragItem::Project { from: project_idx });
     }
 
@@ -460,7 +463,7 @@ fn render_project_group(
                 session_idx,
                 session,
                 is_active,
-                active_drag,
+                if force_expand { None } else { Some(active_drag) },
                 actions,
             );
             session_rects.push((project_idx, session_idx, row_rect));
@@ -478,7 +481,7 @@ fn render_session_row(
     session_idx: usize,
     session: &Session,
     is_active: bool,
-    active_drag: &mut Option<DragItem>,
+    active_drag: Option<&mut Option<DragItem>>,
     actions: &mut Vec<SidebarAction>,
 ) -> egui::Rect {
     let status = session.effective_status();
@@ -497,17 +500,18 @@ fn render_session_row(
         Sense::click_and_drag(),
     );
 
+    let current_drag = active_drag.as_deref().and_then(|d| *d);
     let is_dragging_self = matches!(
-        active_drag,
+        current_drag,
         Some(DragItem::Session {
             project_idx: p,
             from,
-        }) if *p == project_idx && *from == session_idx
+        }) if p == project_idx && from == session_idx
     );
 
     let bg = if is_dragging_self || is_active {
         theme::ACCENT_BG
-    } else if response.hovered() && active_drag.is_none() {
+    } else if response.hovered() && current_drag.is_none() {
         theme::BG_HOVER
     } else {
         Color32::TRANSPARENT
@@ -595,8 +599,10 @@ fn render_session_row(
             .rect_filled(fill_rect, CornerRadius::same(2), theme::ORANGE);
     }
 
-    if response.drag_started() {
-        *active_drag = Some(DragItem::Session {
+    if response.drag_started()
+        && let Some(drag_slot) = active_drag
+    {
+        *drag_slot = Some(DragItem::Session {
             project_idx,
             from: session_idx,
         });

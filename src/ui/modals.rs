@@ -143,8 +143,9 @@ pub fn render_modals(
                     }
 
                     ui.add_space(18.0);
+                    let enter_submitted = ctx.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if primary_button(ui, "创建项目").clicked() {
+                        if primary_button(ui, "创建项目").clicked() || enter_submitted {
                             let clean_name = name.trim();
                             let expanded = theme::expand_tilde(directory.trim());
                             if clean_name.is_empty() {
@@ -270,8 +271,9 @@ pub fn render_modals(
                         ui.label(RichText::new(msg).size(12.0).color(theme::RED));
                     }
                     ui.add_space(16.0);
+                    let enter_submitted = ctx.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if primary_button(ui, "保存").clicked() {
+                        if primary_button(ui, "保存").clicked() || enter_submitted {
                             let clean = name.trim();
                             if clean.is_empty() {
                                 *error = Some("名称不能为空".to_string());
@@ -311,8 +313,9 @@ pub fn render_modals(
                         ui.label(RichText::new(msg).size(12.0).color(theme::RED));
                     }
                     ui.add_space(16.0);
+                    let enter_submitted = ctx.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if primary_button(ui, "保存").clicked() {
+                        if primary_button(ui, "保存").clicked() || enter_submitted {
                             let clean = title.trim();
                             if clean.is_empty() {
                                 *error = Some("标题不能为空".to_string());
@@ -359,16 +362,20 @@ pub fn render_modals(
                         ui.label(RichText::new(msg).size(12.0).color(theme::RED));
                     }
                     ui.add_space(16.0);
+                    let enter_submitted = ctx.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if primary_button(ui, "创建").clicked() {
+                        if primary_button(ui, "创建").clicked() || enter_submitted {
                             let clean = relative_path.trim();
-                            if clean.is_empty() || clean.contains("..") {
-                                *error = Some("请输入有效的相对文件路径".to_string());
-                            } else {
-                                action = Some(ModalAction::CreateFile {
-                                    relative_path: clean.to_string(),
-                                });
-                                should_close = true;
+                            match crate::files::validate_new_file_relative_path(clean) {
+                                Ok(_) => {
+                                    action = Some(ModalAction::CreateFile {
+                                        relative_path: clean.to_string(),
+                                    });
+                                    should_close = true;
+                                }
+                                Err(msg) => {
+                                    *error = Some(msg);
+                                }
                             }
                         }
                         if ui.button("取消").clicked() {

@@ -40,47 +40,337 @@ pub enum TerminalAction {
     CreateNewSession,
 }
 
-struct BoldTextRun {
-    start_col: usize,
-    text: String,
-    style: terminal::TerminalCellStyle,
-}
-
-fn append_terminal_run(
-    job: &mut LayoutJob,
-    bold_runs: &mut Vec<BoldTextRun>,
-    style: terminal::TerminalCellStyle,
-    start_col: usize,
-    text: String,
-    font: &FontId,
-) {
-    job.append(&text, 0.0, terminal_text_format(style, font));
-    if style.bold {
-        bold_runs.push(BoldTextRun {
-            start_col,
-            text,
-            style,
-        });
-    }
-}
-
-fn terminal_text_format(style: terminal::TerminalCellStyle, font: &FontId) -> TextFormat {
-    let color = if style.dim {
+fn terminal_foreground_color(style: terminal::TerminalCellStyle) -> Color32 {
+    if style.dim {
         style.foreground.gamma_multiply(0.55)
     } else {
         style.foreground
-    };
+    }
+}
+
+fn terminal_glyph_format(style: terminal::TerminalCellStyle, font: &FontId) -> TextFormat {
     TextFormat {
         font_id: font.clone(),
-        color,
-        background: style.background,
+        color: terminal_foreground_color(style),
+        background: Color32::TRANSPARENT,
         italics: style.italic,
-        underline: if style.underline {
-            Stroke::new(1.0, color)
-        } else {
-            Stroke::new(0.0, Color32::TRANSPARENT)
-        },
+        underline: Stroke::NONE,
         ..Default::default()
+    }
+}
+
+fn same_glyph_style(a: terminal::TerminalCellStyle, b: terminal::TerminalCellStyle) -> bool {
+    a.foreground == b.foreground && a.bold == b.bold && a.dim == b.dim && a.italic == b.italic
+}
+
+fn paint_terminal_run(
+    ui: &mut Ui,
+    painter: &egui::Painter,
+    pos: egui::Pos2,
+    text: &str,
+    style: terminal::TerminalCellStyle,
+    font: &FontId,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    job.append(text, 0.0, terminal_glyph_format(style, font));
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    if style.bold {
+        painter.galley(pos, galley.clone(), theme::TEXT_PRIMARY);
+        painter.galley(egui::pos2(pos.x + 0.45, pos.y), galley, theme::TEXT_PRIMARY);
+    } else {
+        painter.galley(pos, galley, theme::TEXT_PRIMARY);
+    }
+}
+
+fn paint_block_element(painter: &egui::Painter, rect: egui::Rect, ch: char, color: Color32) -> bool {
+    let w = rect.width();
+    let h = rect.height();
+    let mid_x = rect.min.x + w * 0.5;
+    let mid_y = rect.min.y + h * 0.5;
+
+    let fill = |r: egui::Rect, c: Color32| {
+        painter.rect_filled(r, 0.0, c);
+    };
+    let q_tl = egui::Rect::from_min_max(rect.min, egui::pos2(mid_x, mid_y));
+    let q_tr = egui::Rect::from_min_max(egui::pos2(mid_x, rect.min.y), egui::pos2(rect.max.x, mid_y));
+    let q_bl = egui::Rect::from_min_max(egui::pos2(rect.min.x, mid_y), egui::pos2(mid_x, rect.max.y));
+    let q_br = egui::Rect::from_min_max(egui::pos2(mid_x, mid_y), rect.max);
+
+    match ch {
+        '\u{2580}' => fill(
+            egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x, mid_y)),
+            color,
+        ),
+        '\u{2581}'..='\u{2587}' => {
+            let eighths = (ch as u32 - 0x2580) as f32;
+            let top = rect.max.y - h * (eighths / 8.0);
+            fill(
+                egui::Rect::from_min_max(egui::pos2(rect.min.x, top), rect.max),
+                color,
+            );
+        }
+        '\u{2588}' => fill(rect, color),
+        '\u{2589}'..='\u{258F}' => {
+            let eighths = (0x2590 - ch as u32) as f32;
+            let right = rect.min.x + w * (eighths / 8.0);
+            fill(
+                egui::Rect::from_min_max(rect.min, egui::pos2(right, rect.max.y)),
+                color,
+            );
+        }
+        '\u{2590}' => fill(
+            egui::Rect::from_min_max(egui::pos2(mid_x, rect.min.y), rect.max),
+            color,
+        ),
+        '\u{2591}' => fill(rect, color.gamma_multiply(0.25)),
+        '\u{2592}' => fill(rect, color.gamma_multiply(0.50)),
+        '\u{2593}' => fill(rect, color.gamma_multiply(0.75)),
+        '\u{2594}' => fill(
+            egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.min.y + h / 8.0)),
+            color,
+        ),
+        '\u{2595}' => fill(
+            egui::Rect::from_min_max(egui::pos2(rect.max.x - w / 8.0, rect.min.y), rect.max),
+            color,
+        ),
+        '\u{2596}' => fill(q_bl, color),
+        '\u{2597}' => fill(q_br, color),
+        '\u{2598}' => fill(q_tl, color),
+        '\u{2599}' => {
+            fill(q_tl, color);
+            fill(q_bl, color);
+            fill(q_br, color);
+        }
+        '\u{259A}' => {
+            fill(q_tl, color);
+            fill(q_br, color);
+        }
+        '\u{259B}' => {
+            fill(q_tl, color);
+            fill(q_tr, color);
+            fill(q_bl, color);
+        }
+        '\u{259C}' => {
+            fill(q_tl, color);
+            fill(q_tr, color);
+            fill(q_br, color);
+        }
+        '\u{259D}' => fill(q_tr, color),
+        '\u{259E}' => {
+            fill(q_tr, color);
+            fill(q_bl, color);
+        }
+        '\u{259F}' => {
+            fill(q_tr, color);
+            fill(q_bl, color);
+            fill(q_br, color);
+        }
+        _ => return false,
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_terminal_row(
+    ui: &mut Ui,
+    term: &terminal::TerminalSession,
+    row: u16,
+    pty_cols: u16,
+    origin: egui::Pos2,
+    char_width: f32,
+    row_height: f32,
+    font: &FontId,
+) {
+    let painter = ui.painter().clone();
+    let y = origin.y + f32::from(row) * row_height;
+    let y_next = origin.y + f32::from(row + 1) * row_height;
+
+    // Pass 1: paint merged cell background rectangles on the exact terminal grid.
+    let mut bg_run: Option<(u16, u16, Color32)> = None;
+    for col in 0..pty_cols {
+        let Some(cell) = term.cell(row, col) else {
+            break;
+        };
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        let span = if cell.is_wide() { 2u16 } else { 1u16 }.min(pty_cols.saturating_sub(col));
+        let style = terminal::terminal_cell_style(cell, theme::TEXT_PRIMARY, theme::BG_TERMINAL);
+        if style.background != theme::BG_TERMINAL {
+            match bg_run {
+                Some((start, end, color)) if end == col && color == style.background => {
+                    bg_run = Some((start, col + span, color));
+                }
+                Some((start, end, color)) => {
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(origin.x + f32::from(start) * char_width, y),
+                            egui::pos2(origin.x + f32::from(end) * char_width, y_next),
+                        ),
+                        0.0,
+                        color,
+                    );
+                    bg_run = Some((col, col + span, style.background));
+                }
+                None => {
+                    bg_run = Some((col, col + span, style.background));
+                }
+            }
+        } else if let Some((start, end, color)) = bg_run.take() {
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(origin.x + f32::from(start) * char_width, y),
+                    egui::pos2(origin.x + f32::from(end) * char_width, y_next),
+                ),
+                0.0,
+                color,
+            );
+        }
+    }
+    if let Some((start, end, color)) = bg_run {
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(origin.x + f32::from(start) * char_width, y),
+                egui::pos2(origin.x + f32::from(end) * char_width, y_next),
+            ),
+            0.0,
+            color,
+        );
+    }
+
+    // Pass 2: paint foreground glyphs and underlines locked to exact grid columns.
+    let mut ascii_run: Option<(u16, terminal::TerminalCellStyle, String)> = None;
+    let mut ul_run: Option<(u16, u16, Color32)> = None;
+    let underline_y = y + row_height - 1.5;
+
+    let flush_ascii =
+        |ui: &mut Ui, run: &mut Option<(u16, terminal::TerminalCellStyle, String)>| {
+            if let Some((start_col, style, text)) = run.take() {
+                let trimmed = text.trim_end_matches(' ');
+                if !trimmed.is_empty() {
+                    paint_terminal_run(
+                        ui,
+                        &painter,
+                        egui::pos2(origin.x + f32::from(start_col) * char_width, y),
+                        trimmed,
+                        style,
+                        font,
+                    );
+                }
+            }
+        };
+
+    for col in 0..pty_cols {
+        let Some(cell) = term.cell(row, col) else {
+            break;
+        };
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        let span = if cell.is_wide() { 2u16 } else { 1u16 }.min(pty_cols.saturating_sub(col));
+        let style = terminal::terminal_cell_style(cell, theme::TEXT_PRIMARY, theme::BG_TERMINAL);
+
+        if style.underline {
+            let fg = terminal_foreground_color(style);
+            match ul_run {
+                Some((start, end, color)) if end == col && color == fg => {
+                    ul_run = Some((start, col + span, color));
+                }
+                Some((start, end, color)) => {
+                    painter.hline(
+                        (origin.x + f32::from(start) * char_width)
+                            ..=(origin.x + f32::from(end) * char_width),
+                        underline_y,
+                        Stroke::new(1.0, color),
+                    );
+                    ul_run = Some((col, col + span, fg));
+                }
+                None => {
+                    ul_run = Some((col, col + span, fg));
+                }
+            }
+        } else if let Some((start, end, color)) = ul_run.take() {
+            painter.hline(
+                (origin.x + f32::from(start) * char_width)
+                    ..=(origin.x + f32::from(end) * char_width),
+                underline_y,
+                Stroke::new(1.0, color),
+            );
+        }
+
+        let contents = if cell.has_contents() {
+            cell.contents()
+        } else {
+            ""
+        };
+        if contents.is_empty() || contents == " " {
+            if let Some((_, run_style, ref mut text)) = ascii_run {
+                if same_glyph_style(run_style, style) {
+                    text.push(' ');
+                } else {
+                    flush_ascii(ui, &mut ascii_run);
+                }
+            }
+            continue;
+        }
+
+        let is_ascii_graphic =
+            !cell.is_wide() && contents.len() == 1 && contents.as_bytes()[0].is_ascii_graphic();
+        if is_ascii_graphic {
+            match &mut ascii_run {
+                Some((_, run_style, text)) if same_glyph_style(*run_style, style) => {
+                    text.push_str(contents);
+                }
+                _ => {
+                    flush_ascii(ui, &mut ascii_run);
+                    ascii_run = Some((col, style, contents.to_string()));
+                }
+            }
+        } else {
+            flush_ascii(ui, &mut ascii_run);
+            let cell_rect = egui::Rect::from_min_max(
+                egui::pos2(origin.x + f32::from(col) * char_width, y),
+                egui::pos2(origin.x + f32::from(col + span) * char_width, y_next),
+            );
+            let mut chars = contents.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next())
+                && paint_block_element(&painter, cell_rect, ch, terminal_foreground_color(style))
+            {
+                continue;
+            }
+
+            let mut job = LayoutJob::default();
+            job.wrap.max_width = f32::INFINITY;
+            job.append(contents, 0.0, terminal_glyph_format(style, font));
+            let galley = ui.fonts_mut(|f| f.layout_job(job));
+            let slot_x = cell_rect.min.x;
+            let slot_w = cell_rect.width();
+            let draw_x = slot_x + ((slot_w - galley.size().x) * 0.5).max(0.0);
+            let draw_pos = egui::pos2(draw_x, y);
+            if style.bold {
+                painter.galley(draw_pos, galley.clone(), theme::TEXT_PRIMARY);
+                painter.galley(
+                    egui::pos2(draw_pos.x + 0.45, draw_pos.y),
+                    galley,
+                    theme::TEXT_PRIMARY,
+                );
+            } else {
+                painter.galley(draw_pos, galley, theme::TEXT_PRIMARY);
+            }
+        }
+    }
+
+    flush_ascii(ui, &mut ascii_run);
+    if let Some((start, end, color)) = ul_run {
+        painter.hline(
+            (origin.x + f32::from(start) * char_width)..=(origin.x + f32::from(end) * char_width),
+            underline_y,
+            Stroke::new(1.0, color),
+        );
     }
 }
 
@@ -265,19 +555,17 @@ pub fn render_terminal_view(
                         let cols = ((viewport.width() / char_width).floor() as u16).clamp(30, 300);
                         let rows = ((viewport.height() / row_height).floor() as u16).clamp(8, 120);
                         let _ = term.resize(cols, rows);
-                        let contents = term.plain_contents();
                         let cursor = term.cursor_position();
                         let pty_cols = term.cols();
                         let pty_rows = term.rows() as usize;
-                        let lines: Vec<&str> = contents.split('\n').collect();
-                        let total_rows = lines.len().max(pty_rows);
+                        let total_rows = pty_rows;
                         let (grid_rect, _) = ui.allocate_exact_size(
                             vec2(viewport.width(), total_rows as f32 * row_height),
                             Sense::hover(),
                         );
                         let origin = grid_rect.min;
                         grid_origin = origin;
-                        let painter = ui.painter();
+                        let painter = ui.painter().clone();
 
                         // Update text selection from mouse gestures (drag, double-click, triple-click)
                         if !modal_open {
@@ -294,11 +582,8 @@ pub fn render_terminal_view(
                             if response.triple_clicked() {
                                 if let Some(pos) = interact_pos.filter(|p| area_rect.contains(*p)) {
                                     let (row, _) = pos_to_cell_0based(
-                                        ui,
-                                        &lines,
                                         origin,
                                         pos,
-                                        &font,
                                         char_width,
                                         row_height,
                                         pty_cols,
@@ -315,20 +600,17 @@ pub fn render_terminal_view(
                             } else if response.double_clicked() {
                                 if let Some(pos) = interact_pos.filter(|p| area_rect.contains(*p)) {
                                     let (row, col) = pos_to_cell_0based(
-                                        ui,
-                                        &lines,
                                         origin,
                                         pos,
-                                        &font,
                                         char_width,
                                         row_height,
                                         pty_cols,
                                         total_rows as u16,
                                     );
-                                    let (c0, c1) = select_word_bounds(
-                                        lines.get(row as usize).copied().unwrap_or(""),
-                                        col,
-                                    );
+                                    let contents = term.plain_contents();
+                                    let target_line =
+                                        contents.split('\n').nth(row as usize).unwrap_or("");
+                                    let (c0, c1) = select_word_bounds(target_line, col);
                                     selection = Some(TerminalSelection {
                                         anchor: (row, c0),
                                         head: (row, c1),
@@ -340,11 +622,8 @@ pub fn render_terminal_view(
                             } else if primary_pressed {
                                 if let Some(pos) = interact_pos.filter(|p| area_rect.contains(*p)) {
                                     let cell = pos_to_cell_0based(
-                                        ui,
-                                        &lines,
                                         origin,
                                         pos,
-                                        &font,
                                         char_width,
                                         row_height,
                                         pty_cols,
@@ -363,11 +642,8 @@ pub fn render_terminal_view(
                                     if ds.dragging || pos.distance(ds.start_pos) >= 4.0 {
                                         ds.dragging = true;
                                         let head = pos_to_cell_0based(
-                                            ui,
-                                            &lines,
                                             origin,
                                             pos,
-                                            &font,
                                             char_width,
                                             row_height,
                                             pty_cols,
@@ -395,82 +671,19 @@ pub fn render_terminal_view(
                             }
                         }
 
-                        // Paint each PTY row at exact y = origin.y + r * row_height
-                        // so full-screen TUIs (e.g. Copilot CLI) anchor flush at the bottom
-                        // and the cursor aligns 1:1 with the character grid.
+                        // Paint each PTY row on the exact fixed character cell grid
+                        // so wide CJK glyphs, bold runs, and right-edge TUI scrollbars stay aligned.
                         for r in 0..pty_rows {
-                            let mut job = LayoutJob::default();
-                            job.wrap.max_width = f32::INFINITY;
-                            let mut active_style = None;
-                            let mut active_text = String::new();
-                            let mut active_start_col = 0;
-                            let mut bold_runs = Vec::new();
-
-                            for col in 0..pty_cols {
-                                let Some(cell) = term.cell(r as u16, col) else {
-                                    break;
-                                };
-                                if cell.is_wide_continuation() {
-                                    continue;
-                                }
-                                let style = terminal::terminal_cell_style(
-                                    cell,
-                                    theme::TEXT_PRIMARY,
-                                    theme::BG_TERMINAL,
-                                );
-                                if let Some(previous_style) =
-                                    active_style.filter(|active| *active != style)
-                                {
-                                    append_terminal_run(
-                                        &mut job,
-                                        &mut bold_runs,
-                                        previous_style,
-                                        active_start_col,
-                                        std::mem::take(&mut active_text),
-                                        &font,
-                                    );
-                                    active_start_col = col as usize;
-                                } else if active_style.is_none() {
-                                    active_start_col = col as usize;
-                                }
-                                active_style = Some(style);
-                                active_text.push_str(if cell.has_contents() {
-                                    cell.contents()
-                                } else {
-                                    " "
-                                });
-                            }
-                            if let Some(style) = active_style {
-                                append_terminal_run(
-                                    &mut job,
-                                    &mut bold_runs,
-                                    style,
-                                    active_start_col,
-                                    active_text,
-                                    &font,
-                                );
-                            }
-
-                            let galley = ui.fonts_mut(|f| f.layout_job(job));
-                            let y = origin.y + r as f32 * row_height;
-                            painter.galley(egui::pos2(origin.x, y), galley, theme::TEXT_PRIMARY);
-
-                            for run in bold_runs {
-                                let mut bold_job = LayoutJob::default();
-                                bold_job.wrap.max_width = f32::INFINITY;
-                                let mut format = terminal_text_format(run.style, &font);
-                                format.background = Color32::TRANSPARENT;
-                                bold_job.append(&run.text, 0.0, format);
-                                let bold_galley = ui.fonts_mut(|f| f.layout_job(bold_job));
-                                painter.galley(
-                                    egui::pos2(
-                                        origin.x + run.start_col as f32 * char_width + 0.35,
-                                        y,
-                                    ),
-                                    bold_galley,
-                                    theme::TEXT_PRIMARY,
-                                );
-                            }
+                            paint_terminal_row(
+                                ui,
+                                term,
+                                r as u16,
+                                pty_cols,
+                                origin,
+                                char_width,
+                                row_height,
+                                &font,
+                            );
                         }
 
                         // Paint text selection highlight overlay
@@ -478,8 +691,6 @@ pub fn render_terminal_view(
                             let ((r0, c0), (r1, c1)) = sel.ordered();
                             let sel_fill = theme::ACCENT.gamma_multiply(0.35);
                             for row in r0..=r1 {
-                                let row_idx = row as usize;
-                                let line = lines.get(row_idx).copied().unwrap_or("");
                                 let start_col = if row == r0 { c0 as usize } else { 0 };
                                 let end_col = if row == r1 {
                                     (c1 as usize + 1).min(pty_cols as usize)
@@ -489,10 +700,8 @@ pub fn render_terminal_view(
                                 if end_col <= start_col {
                                     continue;
                                 }
-                                let x0 = origin.x
-                                    + measure_cursor_x(ui, line, start_col, &font, char_width);
-                                let x1 = origin.x
-                                    + measure_cursor_x(ui, line, end_col, &font, char_width);
+                                let x0 = origin.x + start_col as f32 * char_width;
+                                let x1 = origin.x + end_col as f32 * char_width;
                                 let y0 = origin.y + f32::from(row) * row_height;
                                 let sel_rect = egui::Rect::from_min_max(
                                     egui::pos2(x0, y0),
@@ -503,15 +712,7 @@ pub fn render_terminal_view(
                         }
 
                         if let Some((row, col)) = cursor {
-                            let row_idx = row as usize;
-                            let cx = origin.x
-                                + measure_cursor_x(
-                                    ui,
-                                    lines.get(row_idx).copied().unwrap_or(""),
-                                    col as usize,
-                                    &font,
-                                    char_width,
-                                );
+                            let cx = origin.x + f32::from(col) * char_width;
                             let cy = origin.y + f32::from(row) * row_height;
                             let cursor_rect = egui::Rect::from_min_size(
                                 egui::pos2(cx, cy),
@@ -847,13 +1048,9 @@ fn handle_terminal_input(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn pos_to_cell_0based(
-    ui: &Ui,
-    lines: &[&str],
     origin: egui::Pos2,
     pos: egui::Pos2,
-    font: &FontId,
     char_width: f32,
     row_height: f32,
     max_cols: u16,
@@ -862,41 +1059,17 @@ fn pos_to_cell_0based(
     let row = ((pos.y - origin.y) / row_height)
         .floor()
         .clamp(0.0, f32::from(max_rows.saturating_sub(1))) as u16;
-    let rel_x = (pos.x - origin.x).max(0.0);
-    let line = lines.get(row as usize).copied().unwrap_or("");
-    let max_c = max_cols.saturating_sub(1) as usize;
-
-    let mut prefix = String::new();
-    let mut prev_x = 0.0f32;
-    let mut col = 0usize;
-
-    for ch in line.chars() {
-        let w = char_display_width(ch);
-        prefix.push(ch);
-        let next_x = ui.fonts_mut(|f| {
-            f.layout_no_wrap(prefix.clone(), font.clone(), Color32::WHITE)
-                .size()
-                .x
-        });
-        if rel_x < (prev_x + next_x) * 0.5 {
-            return (row, col.min(max_c) as u16);
-        }
-        prev_x = next_x;
-        col += w;
-        if col >= max_c {
-            return (row, max_c as u16);
-        }
-    }
-
-    let extra = ((rel_x - prev_x).max(0.0) / char_width).floor() as usize;
-    (row, (col + extra).min(max_c) as u16)
+    let col = ((pos.x - origin.x) / char_width)
+        .floor()
+        .clamp(0.0, f32::from(max_cols.saturating_sub(1))) as u16;
+    (row, col)
 }
 
 fn select_word_bounds(line: &str, target_col: u16) -> (u16, u16) {
     let mut cells: Vec<(usize, usize, char)> = Vec::new();
     let mut col = 0usize;
     for ch in line.chars() {
-        let w = char_display_width(ch).max(1);
+        let w = crate::terminal::char_display_width(ch).max(1);
         cells.push((col, col + w - 1, ch));
         col += w;
     }
@@ -917,59 +1090,4 @@ fn select_word_bounds(line: &str, target_col: u16) -> (u16, u16) {
         end += 1;
     }
     (cells[start].0 as u16, cells[end].1 as u16)
-}
-
-/// Computes the exact pixel X offset of terminal column `target_col` on `line`,
-/// accounting for wide CJK glyphs whose rendered advance may differ from `2 * char_width`.
-fn measure_cursor_x(
-    ui: &Ui,
-    line: &str,
-    target_col: usize,
-    font: &FontId,
-    char_width: f32,
-) -> f32 {
-    if target_col == 0 {
-        return 0.0;
-    }
-    let mut prefix = String::new();
-    let mut cols_used = 0usize;
-    for ch in line.chars() {
-        let w = char_display_width(ch);
-        if cols_used + w > target_col {
-            break;
-        }
-        prefix.push(ch);
-        cols_used += w;
-        if cols_used == target_col {
-            break;
-        }
-    }
-    let prefix_w = if prefix.is_empty() {
-        0.0
-    } else {
-        ui.fonts_mut(|f| f.layout_no_wrap(prefix, font.clone(), Color32::WHITE).size().x)
-    };
-    let remaining = target_col.saturating_sub(cols_used);
-    prefix_w + remaining as f32 * char_width
-}
-
-fn char_display_width(ch: char) -> usize {
-    let cp = ch as u32;
-    let is_wide = matches!(
-        cp,
-        0x1100..=0x115F
-            | 0x2E80..=0x303E
-            | 0x3041..=0x33FF
-            | 0x3400..=0x4DBF
-            | 0x4E00..=0xA4CF
-            | 0xAC00..=0xD7A3
-            | 0xF900..=0xFAFF
-            | 0xFE10..=0xFE19
-            | 0xFE30..=0xFE6F
-            | 0xFF01..=0xFF60
-            | 0xFFE0..=0xFFE6
-            | 0x20000..=0x2FFFD
-            | 0x30000..=0x3FFFD
-    );
-    if is_wide { 2 } else { 1 }
 }

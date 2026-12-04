@@ -87,7 +87,7 @@ pub fn render_git_toolbar_controls(
                         .hint_text(RichText::new("搜索提交/作者/哈希...").color(theme::TEXT_MUTED)),
                 );
                 if resp.changed() {
-                    cache.refresh_commits();
+                    cache.apply_search_filter();
                 }
             });
         });
@@ -481,7 +481,7 @@ fn render_commit_history_pane(ui: &mut Ui, cache: &mut ProjectGitCache, height: 
 }
 
 fn render_commit_detail_pane(ui: &mut Ui, cache: &mut ProjectGitCache, total_h: f32) {
-    let Some(detail) = cache.detail.clone() else {
+    let Some(detail) = cache.detail.as_ref() else {
         ui.centered_and_justified(|ui| {
             ui.label(
                 RichText::new("选择一条提交查看变更文件与详情")
@@ -492,7 +492,9 @@ fn render_commit_detail_pane(ui: &mut Ui, cache: &mut ProjectGitCache, total_h: 
         return;
     };
 
-    let top_h = (total_h * 0.48).clamp(160.0, total_h - 160.0);
+    let max_top = (total_h - 160.0).max(80.0);
+    let min_top = 160.0_f32.min(max_top);
+    let top_h = (total_h * 0.48).clamp(min_top, max_top);
     let bottom_h = (total_h - top_h - 2.0).max(120.0);
 
     // Top half: Vertically indented Changed File Tree + File Diff
@@ -544,7 +546,13 @@ fn render_commit_detail_pane(ui: &mut Ui, cache: &mut ProjectGitCache, total_h: 
                         .inner_margin(Margin::same(8))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
-                            for line in cache.diff.lines().take(200) {
+                            const MAX_DIFF_LINES: usize = 200;
+                            let mut total_lines = 0usize;
+                            for line in cache.diff.lines() {
+                                total_lines += 1;
+                                if total_lines > MAX_DIFF_LINES {
+                                    continue;
+                                }
                                 let color = if line.starts_with('+') && !line.starts_with("+++") {
                                     theme::GREEN
                                 } else if line.starts_with('-') && !line.starts_with("---") {
@@ -561,19 +569,20 @@ fn render_commit_detail_pane(ui: &mut Ui, cache: &mut ProjectGitCache, total_h: 
                                         .color(color),
                                 );
                             }
+                            if total_lines > MAX_DIFF_LINES {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "… Diff 已截断，仅显示前 {MAX_DIFF_LINES} / {total_lines} 行"
+                                    ))
+                                    .size(11.0)
+                                    .color(theme::TEXT_MUTED),
+                                );
+                            }
                         });
                 }
             });
         });
-
-    if let Some(dir) = toggled_dir
-        && !cache.collapsed_file_dirs.remove(&dir)
-    {
-        cache.collapsed_file_dirs.insert(dir);
-    }
-    if let Some(file) = clicked_file {
-        cache.select_file(&file);
-    }
 
     // Divider between top changed files & bottom commit metadata
     ui.painter().hline(
@@ -694,6 +703,15 @@ fn render_commit_detail_pane(ui: &mut Ui, cache: &mut ProjectGitCache, total_h: 
                 }
             });
         });
+
+    if let Some(dir) = toggled_dir
+        && !cache.collapsed_file_dirs.remove(&dir)
+    {
+        cache.collapsed_file_dirs.insert(dir);
+    }
+    if let Some(file) = clicked_file {
+        cache.select_file(&file);
+    }
 }
 
 fn render_changed_file_node(

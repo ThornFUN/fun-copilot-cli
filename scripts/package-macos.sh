@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+INSTALL_APP=false
+for arg in "$@"; do
+    case "$arg" in
+        --install) INSTALL_APP=true ;;
+        *)
+            echo "Usage: $0 [--install]" >&2
+            exit 1
+            ;;
+    esac
+done
+
 APP_NAME="fun-copilot-cli"
 DISPLAY_NAME="fun-copilot-cli"
 BUNDLE_ID="com.fun-copilot-cli.app"
@@ -171,26 +182,40 @@ codesign --force --deep --sign - "$APP_BUNDLE"
 
 echo "==> Creating DMG installer (${DMG_PATH})..."
 TMP_DMG="$DIST_DIR/${APP_NAME}-tmp.dmg"
-MOUNT_DIR="$(mktemp -d /tmp/${APP_NAME}-dmg.XXXXXX)"
+MOUNT_DIR="$(mktemp -d /private/tmp/${APP_NAME}-dmg.XXXXXX)"
+ATTACHED_DEV=""
 cleanup_dmg() {
-    hdiutil detach "$MOUNT_DIR" -quiet 2>/dev/null || true
+    if [ -n "$ATTACHED_DEV" ]; then
+        hdiutil detach "$ATTACHED_DEV" -force -quiet 2>/dev/null || true
+    fi
     rm -rf "$MOUNT_DIR" "$TMP_DMG"
 }
 trap cleanup_dmg EXIT
 
 rm -f "$DMG_PATH" "$TMP_DMG"
-hdiutil create -size 32m -fs HFS+ -volname "${DISPLAY_NAME}" -ov "$TMP_DMG" >/dev/null
-hdiutil attach "$TMP_DMG" -mountpoint "$MOUNT_DIR" -nobrowse -quiet
+APP_SIZE_MB=$(du -sm "$APP_BUNDLE" | awk '{print $1}')
+DMG_SIZE_MB=$((APP_SIZE_MB + 16))
+if [ "$DMG_SIZE_MB" -lt 32 ]; then
+    DMG_SIZE_MB=32
+fi
+hdiutil create -size "${DMG_SIZE_MB}m" -fs HFS+ -volname "${DISPLAY_NAME}" -ov "$TMP_DMG" >/dev/null
+ATTACHED_DEV="$(hdiutil attach "$TMP_DMG" -mountpoint "$MOUNT_DIR" -nobrowse | awk 'NR==1{print $1}')"
 cp -R "$APP_BUNDLE" "$MOUNT_DIR/"
 ln -s /Applications "$MOUNT_DIR/Applications"
-hdiutil detach "$MOUNT_DIR" -quiet
+sync
+hdiutil detach "$ATTACHED_DEV" -force -quiet
+ATTACHED_DEV=""
 hdiutil convert "$TMP_DMG" -format UDZO -o "$DMG_PATH" >/dev/null
 rm -rf "$MOUNT_DIR" "$TMP_DMG"
 trap - EXIT
 
-echo "==> Installing to /Applications/${APP_NAME}.app..."
-rm -rf "/Applications/${APP_NAME}.app"
-cp -R "$APP_BUNDLE" "/Applications/${APP_NAME}.app"
+if [ "$INSTALL_APP" = true ]; then
+    echo "==> Installing to /Applications/${APP_NAME}.app..."
+    rm -rf "/Applications/${APP_NAME}.app"
+    cp -R "$APP_BUNDLE" "/Applications/${APP_NAME}.app"
+else
+    echo "==> Skipping /Applications install (pass --install to install locally)."
+fi
 
 echo "==> Done!"
 ls -lh "$DIST_DIR"
