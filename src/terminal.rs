@@ -221,12 +221,12 @@ impl TerminalSession {
         (screen.mouse_protocol_mode(), screen.mouse_protocol_encoding())
     }
 
-    pub fn formatted_contents(&self) -> String {
-        self.parser.screen().contents_formatted_basic()
-    }
-
     pub fn plain_contents(&self) -> String {
         self.parser.screen().contents()
+    }
+
+    pub fn cell(&self, row: u16, col: u16) -> Option<&vt100::Cell> {
+        self.parser.screen().cell(row, col)
     }
 
     pub fn selected_text(&self, start: (u16, u16), end: (u16, u16)) -> String {
@@ -510,79 +510,42 @@ pub fn encode_mouse_event(
     }
 }
 
-pub fn ansi_segments(line: &str) -> Vec<(String, Color32)> {
-    let mut segments = Vec::new();
-    let mut text = String::new();
-    let mut color = Color32::LIGHT_GRAY;
-    let mut chars = line.chars().peekable();
-    while let Some(character) = chars.next() {
-        if character == '\u{1b}' && chars.peek() == Some(&'[') {
-            chars.next();
-            let mut codes = String::new();
-            for code in chars.by_ref() {
-                if code == 'm' {
-                    break;
-                }
-                codes.push(code);
-            }
-            if !text.is_empty() {
-                segments.push((std::mem::take(&mut text), color));
-            }
-            color = update_ansi_color(color, &codes);
-        } else {
-            text.push(character);
-        }
-    }
-    if !text.is_empty() {
-        segments.push((text, color));
-    }
-    segments
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalCellStyle {
+    pub foreground: Color32,
+    pub background: Color32,
+    pub bold: bool,
+    pub dim: bool,
+    pub italic: bool,
+    pub underline: bool,
 }
 
-fn update_ansi_color(current: Color32, codes: &str) -> Color32 {
-    let values = codes
-        .split(';')
-        .map(|code| code.parse::<u16>().unwrap_or(0))
-        .collect::<Vec<_>>();
-    let mut color = current;
-    let mut index = 0;
-    while index < values.len() {
-        let value = values[index];
-        color = match value {
-            0 | 39 => Color32::LIGHT_GRAY,
-            30 => Color32::from_rgb(35, 38, 42),
-            31 => Color32::from_rgb(220, 70, 70),
-            32 => Color32::from_rgb(75, 190, 105),
-            33 => Color32::from_rgb(220, 185, 75),
-            34 => Color32::from_rgb(90, 145, 230),
-            35 => Color32::from_rgb(190, 105, 210),
-            36 => Color32::from_rgb(70, 190, 200),
-            37 => Color32::LIGHT_GRAY,
-            90 => Color32::GRAY,
-            91 => Color32::LIGHT_RED,
-            92 => Color32::LIGHT_GREEN,
-            93 => Color32::YELLOW,
-            94 => Color32::LIGHT_BLUE,
-            95 => Color32::LIGHT_RED,
-            96 => Color32::LIGHT_BLUE,
-            97 => Color32::WHITE,
-            38 if values.get(index + 1) == Some(&5) => {
-                let c = values.get(index + 2).copied().unwrap_or(7).min(255) as u8;
-                index += 2;
-                indexed_color(c)
-            }
-            38 if values.get(index + 1) == Some(&2) => {
-                let red = values.get(index + 2).copied().unwrap_or(255).min(255) as u8;
-                let green = values.get(index + 3).copied().unwrap_or(255).min(255) as u8;
-                let blue = values.get(index + 4).copied().unwrap_or(255).min(255) as u8;
-                index += 4;
-                Color32::from_rgb(red, green, blue)
-            }
-            _ => color,
-        };
-        index += 1;
+pub fn terminal_cell_style(
+    cell: &vt100::Cell,
+    default_foreground: Color32,
+    default_background: Color32,
+) -> TerminalCellStyle {
+    let mut foreground = terminal_color(cell.fgcolor(), default_foreground);
+    let mut background = terminal_color(cell.bgcolor(), default_background);
+    if cell.inverse() {
+        std::mem::swap(&mut foreground, &mut background);
     }
-    color
+    TerminalCellStyle {
+        foreground,
+        background,
+        bold: cell.bold(),
+        dim: cell.dim(),
+        italic: cell.italic(),
+        underline: cell.underline(),
+    }
+}
+
+fn terminal_color(color: vt100::Color, default: Color32) -> Color32 {
+    match color {
+        vt100::Color::Default => default,
+        vt100::Color::Idx(index) => indexed_color(index),
+        vt100::Color::Rgb(red, green, blue) => Color32::from_rgb(red, green, blue),
+    }
 }
 
 fn indexed_color(index: u8) -> Color32 {
@@ -631,8 +594,8 @@ mod tests {
     use egui::{Color32, Key, Modifiers};
 
     use super::{
-        TerminalSession, ansi_segments, build_copilot_launch_command,
-        build_selection_delete_bytes, encode_mouse_event, terminal_key_bytes,
+        TerminalSession, build_copilot_launch_command, build_selection_delete_bytes,
+        encode_mouse_event, terminal_cell_style, terminal_key_bytes,
     };
     use crate::model::SessionMode;
 
@@ -658,13 +621,39 @@ mod tests {
     }
 
     #[test]
-    fn parses_ansi_foreground_colors() {
-        let segments = ansi_segments("\u{1b}[31mred\u{1b}[0m plain");
-        assert_eq!(
-            segments[0],
-            ("red".to_string(), Color32::from_rgb(220, 70, 70))
+    fn maps_vt100_foreground_background_and_text_attributes() {
+        let mut parser = vt100::Parser::new(
+            std::num::NonZeroU16::new(1).unwrap(),
+            std::num::NonZeroU16::new(4).unwrap(),
+            0,
         );
-        assert_eq!(segments[1], (" plain".to_string(), Color32::LIGHT_GRAY));
+        parser.process(b"\x1b[38;2;12;34;56;48;5;160;1;3;4mX");
+        let cell = parser.screen().cell(0, 0).unwrap();
+        let style = terminal_cell_style(cell, Color32::WHITE, Color32::BLACK);
+
+        assert_eq!(style.foreground, Color32::from_rgb(12, 34, 56));
+        assert_eq!(style.background, Color32::from_rgb(215, 0, 0));
+        assert!(style.bold);
+        assert!(style.italic);
+        assert!(style.underline);
+    }
+
+    #[test]
+    fn inverse_video_swaps_default_foreground_and_background() {
+        let mut parser = vt100::Parser::new(
+            std::num::NonZeroU16::new(1).unwrap(),
+            std::num::NonZeroU16::new(4).unwrap(),
+            0,
+        );
+        parser.process(b"\x1b[7mX");
+        let style = terminal_cell_style(
+            parser.screen().cell(0, 0).unwrap(),
+            Color32::WHITE,
+            Color32::BLACK,
+        );
+
+        assert_eq!(style.foreground, Color32::BLACK);
+        assert_eq!(style.background, Color32::WHITE);
     }
 
     #[test]
@@ -807,7 +796,7 @@ mod tests {
 
         for _ in 0..100 {
             terminal.poll().expect("shell status should be readable");
-            if terminal.formatted_contents().contains("WAVE_NATIVE_PTY_OK") {
+            if terminal.plain_contents().contains("WAVE_NATIVE_PTY_OK") {
                 assert!(terminal.cursor_position().is_some());
                 return;
             }

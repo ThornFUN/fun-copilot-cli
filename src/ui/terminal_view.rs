@@ -40,6 +40,50 @@ pub enum TerminalAction {
     CreateNewSession,
 }
 
+struct BoldTextRun {
+    start_col: usize,
+    text: String,
+    style: terminal::TerminalCellStyle,
+}
+
+fn append_terminal_run(
+    job: &mut LayoutJob,
+    bold_runs: &mut Vec<BoldTextRun>,
+    style: terminal::TerminalCellStyle,
+    start_col: usize,
+    text: String,
+    font: &FontId,
+) {
+    job.append(&text, 0.0, terminal_text_format(style, font));
+    if style.bold {
+        bold_runs.push(BoldTextRun {
+            start_col,
+            text,
+            style,
+        });
+    }
+}
+
+fn terminal_text_format(style: terminal::TerminalCellStyle, font: &FontId) -> TextFormat {
+    let color = if style.dim {
+        style.foreground.gamma_multiply(0.55)
+    } else {
+        style.foreground
+    };
+    TextFormat {
+        font_id: font.clone(),
+        color,
+        background: style.background,
+        italics: style.italic,
+        underline: if style.underline {
+            Stroke::new(1.0, color)
+        } else {
+            Stroke::new(0.0, Color32::TRANSPARENT)
+        },
+        ..Default::default()
+    }
+}
+
 /// Renders compact Terminal-specific controls inside the single unified top toolbar row.
 pub fn render_terminal_toolbar_controls(
     ui: &mut Ui,
@@ -148,10 +192,6 @@ pub fn render_terminal_view(
                 let font = FontId::monospace(13.0);
                 let char_width = ui.fonts_mut(|f| f.glyph_width(&font, 'M')).max(7.5);
                 let row_height = ui.fonts_mut(|f| f.row_height(&font)).max(17.0);
-                let avail_w = ui.available_width();
-                let cols = ((avail_w / char_width).floor() as u16).clamp(30, 300);
-                let rows = ((inner_height / row_height).floor() as u16).clamp(8, 120);
-                let _ = term.resize(cols, rows);
 
                 let area_rect = ui.available_rect_before_wrap();
                 let canvas_id = ui.scope_id().with(("terminal-canvas", session_salt));
@@ -208,10 +248,6 @@ pub fn render_terminal_view(
                 ui.ctx()
                     .data_mut(|d| d.insert_temp(ime_id, ime_preedit.clone()));
 
-                let contents = term.formatted_contents();
-                let cursor = term.cursor_position();
-                let pty_cols = term.cols();
-                let pty_rows = term.rows() as usize;
                 let mut grid_origin = area_rect.min;
                 let mut suppress_tui_mouse = false;
                 let mut auto_copy_selection = false;
@@ -225,11 +261,18 @@ pub fn render_terminal_view(
                     .max_height(inner_height)
                     .stick_to_bottom(true)
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
+                    .show_viewport(ui, |ui, viewport| {
+                        let cols = ((viewport.width() / char_width).floor() as u16).clamp(30, 300);
+                        let rows = ((viewport.height() / row_height).floor() as u16).clamp(8, 120);
+                        let _ = term.resize(cols, rows);
+                        let contents = term.plain_contents();
+                        let cursor = term.cursor_position();
+                        let pty_cols = term.cols();
+                        let pty_rows = term.rows() as usize;
                         let lines: Vec<&str> = contents.split('\n').collect();
                         let total_rows = lines.len().max(pty_rows);
                         let (grid_rect, _) = ui.allocate_exact_size(
-                            vec2(avail_w, total_rows as f32 * row_height),
+                            vec2(viewport.width(), total_rows as f32 * row_height),
                             Sense::hover(),
                         );
                         let origin = grid_rect.min;
@@ -355,26 +398,79 @@ pub fn render_terminal_view(
                         // Paint each PTY row at exact y = origin.y + r * row_height
                         // so full-screen TUIs (e.g. Copilot CLI) anchor flush at the bottom
                         // and the cursor aligns 1:1 with the character grid.
-                        for (r, line) in lines.iter().enumerate() {
-                            if line.is_empty() {
-                                continue;
-                            }
+                        for r in 0..pty_rows {
                             let mut job = LayoutJob::default();
                             job.wrap.max_width = f32::INFINITY;
-                            for (text, color) in terminal::ansi_segments(line) {
-                                job.append(
-                                    &text,
-                                    0.0,
-                                    TextFormat {
-                                        font_id: font.clone(),
-                                        color,
-                                        ..Default::default()
-                                    },
+                            let mut active_style = None;
+                            let mut active_text = String::new();
+                            let mut active_start_col = 0;
+                            let mut bold_runs = Vec::new();
+
+                            for col in 0..pty_cols {
+                                let Some(cell) = term.cell(r as u16, col) else {
+                                    break;
+                                };
+                                if cell.is_wide_continuation() {
+                                    continue;
+                                }
+                                let style = terminal::terminal_cell_style(
+                                    cell,
+                                    theme::TEXT_PRIMARY,
+                                    theme::BG_TERMINAL,
+                                );
+                                if let Some(previous_style) =
+                                    active_style.filter(|active| *active != style)
+                                {
+                                    append_terminal_run(
+                                        &mut job,
+                                        &mut bold_runs,
+                                        previous_style,
+                                        active_start_col,
+                                        std::mem::take(&mut active_text),
+                                        &font,
+                                    );
+                                    active_start_col = col as usize;
+                                } else if active_style.is_none() {
+                                    active_start_col = col as usize;
+                                }
+                                active_style = Some(style);
+                                active_text.push_str(if cell.has_contents() {
+                                    cell.contents()
+                                } else {
+                                    " "
+                                });
+                            }
+                            if let Some(style) = active_style {
+                                append_terminal_run(
+                                    &mut job,
+                                    &mut bold_runs,
+                                    style,
+                                    active_start_col,
+                                    active_text,
+                                    &font,
                                 );
                             }
+
                             let galley = ui.fonts_mut(|f| f.layout_job(job));
                             let y = origin.y + r as f32 * row_height;
                             painter.galley(egui::pos2(origin.x, y), galley, theme::TEXT_PRIMARY);
+
+                            for run in bold_runs {
+                                let mut bold_job = LayoutJob::default();
+                                bold_job.wrap.max_width = f32::INFINITY;
+                                let mut format = terminal_text_format(run.style, &font);
+                                format.background = Color32::TRANSPARENT;
+                                bold_job.append(&run.text, 0.0, format);
+                                let bold_galley = ui.fonts_mut(|f| f.layout_job(bold_job));
+                                painter.galley(
+                                    egui::pos2(
+                                        origin.x + run.start_col as f32 * char_width + 0.35,
+                                        y,
+                                    ),
+                                    bold_galley,
+                                    theme::TEXT_PRIMARY,
+                                );
+                            }
                         }
 
                         // Paint text selection highlight overlay
@@ -774,23 +870,21 @@ fn pos_to_cell_0based(
     let mut prev_x = 0.0f32;
     let mut col = 0usize;
 
-    for (segment, _) in terminal::ansi_segments(line) {
-        for ch in segment.chars() {
-            let w = char_display_width(ch);
-            prefix.push(ch);
-            let next_x = ui.fonts_mut(|f| {
-                f.layout_no_wrap(prefix.clone(), font.clone(), Color32::WHITE)
-                    .size()
-                    .x
-            });
-            if rel_x < (prev_x + next_x) * 0.5 {
-                return (row, col.min(max_c) as u16);
-            }
-            prev_x = next_x;
-            col += w;
-            if col >= max_c {
-                return (row, max_c as u16);
-            }
+    for ch in line.chars() {
+        let w = char_display_width(ch);
+        prefix.push(ch);
+        let next_x = ui.fonts_mut(|f| {
+            f.layout_no_wrap(prefix.clone(), font.clone(), Color32::WHITE)
+                .size()
+                .x
+        });
+        if rel_x < (prev_x + next_x) * 0.5 {
+            return (row, col.min(max_c) as u16);
+        }
+        prev_x = next_x;
+        col += w;
+        if col >= max_c {
+            return (row, max_c as u16);
         }
     }
 
@@ -798,15 +892,13 @@ fn pos_to_cell_0based(
     (row, (col + extra).min(max_c) as u16)
 }
 
-fn select_word_bounds(ansi_line: &str, target_col: u16) -> (u16, u16) {
+fn select_word_bounds(line: &str, target_col: u16) -> (u16, u16) {
     let mut cells: Vec<(usize, usize, char)> = Vec::new();
     let mut col = 0usize;
-    for (segment, _) in terminal::ansi_segments(ansi_line) {
-        for ch in segment.chars() {
-            let w = char_display_width(ch).max(1);
-            cells.push((col, col + w - 1, ch));
-            col += w;
-        }
+    for ch in line.chars() {
+        let w = char_display_width(ch).max(1);
+        cells.push((col, col + w - 1, ch));
+        col += w;
     }
     let target = target_col as usize;
     let Some(hit) = cells.iter().position(|(s, e, _)| target >= *s && target <= *e) else {
@@ -827,11 +919,11 @@ fn select_word_bounds(ansi_line: &str, target_col: u16) -> (u16, u16) {
     (cells[start].0 as u16, cells[end].1 as u16)
 }
 
-/// Computes the exact pixel X offset of terminal column `target_col` on `ansi_line`,
+/// Computes the exact pixel X offset of terminal column `target_col` on `line`,
 /// accounting for wide CJK glyphs whose rendered advance may differ from `2 * char_width`.
 fn measure_cursor_x(
     ui: &Ui,
-    ansi_line: &str,
+    line: &str,
     target_col: usize,
     font: &FontId,
     char_width: f32,
@@ -841,17 +933,15 @@ fn measure_cursor_x(
     }
     let mut prefix = String::new();
     let mut cols_used = 0usize;
-    'outer: for (segment, _) in terminal::ansi_segments(ansi_line) {
-        for ch in segment.chars() {
-            let w = char_display_width(ch);
-            if cols_used + w > target_col {
-                break 'outer;
-            }
-            prefix.push(ch);
-            cols_used += w;
-            if cols_used == target_col {
-                break 'outer;
-            }
+    for ch in line.chars() {
+        let w = char_display_width(ch);
+        if cols_used + w > target_col {
+            break;
+        }
+        prefix.push(ch);
+        cols_used += w;
+        if cols_used == target_col {
+            break;
         }
     }
     let prefix_w = if prefix.is_empty() {
