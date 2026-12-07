@@ -619,6 +619,7 @@ pub fn render_mobile_bottom_dock(
                                                 actions.push(MobileAction::SubmitTerminalPayload(
                                                     payload,
                                                 ));
+                                                mobile_ui.composer.remember_submitted_text();
                                                 mobile_ui.composer.text.clear();
                                                 mobile_ui.composer.attachments.clear();
                                                 mobile_ui.composer.slash_dismissed = false;
@@ -715,6 +716,8 @@ pub fn render_mobile_input_sheet(
     let slash_matches = composer::slash_command_query(mobile_ui.composer.text.trim())
         .map(composer::filter_slash_commands)
         .unwrap_or_default();
+    let slash_popup_open =
+        !slash_matches.is_empty() && !mobile_ui.composer.slash_dismissed;
     let slash_list_h = if !slash_matches.is_empty() && !mobile_ui.composer.slash_dismissed {
         (slash_matches.len().min(3) as f32 * 36.0) + 10.0
     } else {
@@ -752,6 +755,13 @@ pub fn render_mobile_input_sheet(
     }
 
     let input_id = base_id.with("mobile-sheet-text-input");
+    composer::handle_history_navigation(
+        ctx,
+        &mut mobile_ui.composer,
+        input_id,
+        ctx.memory(|memory| memory.has_focus(input_id)),
+        slash_popup_open,
+    );
     let mut submit_now = false;
     let mut pick_files = false;
     let mut remove_attach_id: Option<u64> = None;
@@ -1052,6 +1062,7 @@ pub fn render_mobile_input_sheet(
             .build_payload(terminal_view::format_terminal_file_path)
         {
             actions.push(MobileAction::SubmitTerminalPayload(payload));
+            mobile_ui.composer.remember_submitted_text();
             mobile_ui.composer.text.clear();
             mobile_ui.composer.attachments.clear();
             mobile_ui.composer.slash_dismissed = false;

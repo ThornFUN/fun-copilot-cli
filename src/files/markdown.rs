@@ -70,7 +70,7 @@ struct MarkdownInlineStyle {
     emphasis: bool,
     code: bool,
     strikethrough: bool,
-    link: bool,
+    link: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -328,6 +328,13 @@ pub(super) enum MarkdownImageEntry {
     Error(String),
 }
 
+#[derive(Clone)]
+struct MarkdownLightboxImage {
+    texture: TextureHandle,
+    size: [f32; 2],
+    label: String,
+}
+
 pub(super) fn markdown_image_cache() -> &'static Mutex<HashMap<String, MarkdownImageEntry>> {
     static CACHE: OnceLock<Mutex<HashMap<String, MarkdownImageEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -518,10 +525,17 @@ fn extract_html_attr(tag: &str, attr_name: &str) -> Option<String> {
     }
 }
 
-fn render_markdown_image(ui: &mut Ui, src: &str, alt: &str, title: &str, base_dir: Option<&Path>) {
+fn render_markdown_image(
+    ui: &mut Ui,
+    src: &str,
+    alt: &str,
+    title: &str,
+    base_dir: Option<&Path>,
+    lightbox_id: egui::Id,
+) -> Option<egui::Rect> {
     let trimmed = src.trim();
     if trimmed.is_empty() {
-        return;
+        return None;
     }
 
     let is_remote = trimmed.starts_with("http://") || trimmed.starts_with("https://");
@@ -541,7 +555,9 @@ fn render_markdown_image(ui: &mut Ui, src: &str, alt: &str, title: &str, base_di
             cache.clear();
         }
         match cache.get_mut(&cache_key) {
-            Some(MarkdownImageEntry::ReadyTexture(tex, size)) => Ok(Some((tex.id(), *size))),
+            Some(MarkdownImageEntry::ReadyTexture(tex, size)) => {
+                Ok(Some((tex.clone(), *size)))
+            }
             Some(MarkdownImageEntry::ReadyImage(_, _)) => {
                 if let Some(MarkdownImageEntry::ReadyImage(img, size)) = cache.remove(&cache_key) {
                     let tex = ui.ctx().load_texture(
@@ -549,9 +565,9 @@ fn render_markdown_image(ui: &mut Ui, src: &str, alt: &str, title: &str, base_di
                         img,
                         TextureOptions::LINEAR,
                     );
-                    let id = tex.id();
+                    let handle = tex.clone();
                     cache.insert(cache_key.clone(), MarkdownImageEntry::ReadyTexture(tex, size));
-                    Ok(Some((id, size)))
+                    Ok(Some((handle, size)))
                 } else {
                     Ok(None)
                 }
@@ -585,8 +601,9 @@ fn render_markdown_image(ui: &mut Ui, src: &str, alt: &str, title: &str, base_di
         });
     }
 
+    let mut image_rect = None;
     match state_snapshot {
-        Ok(Some((tex_id, [logical_w, logical_h]))) => {
+        Ok(Some((texture, [logical_w, logical_h]))) => {
             Frame::new()
                 .fill(md_canvas())
                 .corner_radius(CornerRadius::same(theme::RADIUS_MD))
@@ -601,9 +618,38 @@ fn render_markdown_image(ui: &mut Ui, src: &str, alt: &str, title: &str, base_di
                         egui::vec2(logical_w, logical_h)
                     };
                     ui.vertical_centered(|ui| {
-                        let resp = ui.image((tex_id, display_size));
-                        if !title.is_empty() {
-                            resp.on_hover_text(title);
+                        let response = ui.add(
+                            egui::Image::new((texture.id(), display_size))
+                                .sense(egui::Sense::click()),
+                        );
+                        image_rect = Some(response.rect);
+                        let double_clicked = response.double_clicked();
+                        let tooltip = if title.trim().is_empty() {
+                            "双击放大查看".to_string()
+                        } else {
+                            format!("{} · 双击放大查看", title.trim())
+                        };
+                        response
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(tooltip);
+                        if double_clicked {
+                            let label = if !title.trim().is_empty() {
+                                title.trim()
+                            } else if !alt.trim().is_empty() {
+                                alt.trim()
+                            } else {
+                                "图片预览"
+                            };
+                            ui.ctx().data_mut(|data| {
+                                data.insert_temp(
+                                    lightbox_id,
+                                    Some(MarkdownLightboxImage {
+                                        texture: texture.clone(),
+                                        size: [logical_w, logical_h],
+                                        label: label.to_string(),
+                                    }),
+                                );
+                            });
                         }
                         if !alt.trim().is_empty() {
                             ui.add_space(4.0);
@@ -653,6 +699,81 @@ fn render_markdown_image(ui: &mut Ui, src: &str, alt: &str, title: &str, base_di
                 });
             ui.add_space(8.0);
         }
+    }
+    image_rect
+}
+
+fn render_markdown_lightbox(ctx: &egui::Context, lightbox_id: egui::Id) {
+    let Some(image) = ctx
+        .data(|data| data.get_temp::<Option<MarkdownLightboxImage>>(lightbox_id))
+        .flatten()
+    else {
+        return;
+    };
+
+    let screen = ctx.content_rect();
+    let mut close = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+    egui::Area::new(lightbox_id.with("backdrop"))
+        .fixed_pos(screen.min)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            let (rect, response) =
+                ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(rect, 0.0, theme::modal_backdrop());
+            close |= response.clicked();
+        });
+
+    let texture_size = image.texture.size_vec2();
+    let max_size = egui::vec2(
+        (screen.width() * 0.88 - 24.0).max(1.0),
+        (screen.height() * 0.82 - 48.0).max(1.0),
+    );
+    let scale = (max_size.x / texture_size.x.max(1.0))
+        .min(max_size.y / texture_size.y.max(1.0))
+        .min(2.0);
+    let display_size = texture_size * scale;
+    let mut close_button = false;
+
+    egui::Area::new(lightbox_id.with("image"))
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .order(egui::Order::Tooltip)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(theme::bg_elevated())
+                .stroke(Stroke::new(1.0, theme::border_strong()))
+                .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_max_width(display_size.x + 8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{}  ({}×{})",
+                                image.label,
+                                image.size[0].round() as usize,
+                                image.size[1].round() as usize
+                            ))
+                            .size(12.5)
+                            .strong()
+                            .color(theme::text_primary()),
+                        );
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                close_button = ui.small_button("× 关闭").clicked();
+                            },
+                        );
+                    });
+                    ui.add_space(8.0);
+                    ui.vertical_centered(|ui| {
+                        ui.add(egui::Image::new((image.texture.id(), display_size)));
+                    });
+                });
+        });
+
+    if close || close_button {
+        ctx.data_mut(|data| data.insert_temp(lightbox_id, None::<MarkdownLightboxImage>));
     }
 }
 
@@ -978,9 +1099,9 @@ fn parse_markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
                 inline_style_stack.push(inline_style.clone());
                 inline_style.strikethrough = true;
             }
-            Event::Start(Tag::Link { .. }) => {
+            Event::Start(Tag::Link { dest_url, .. }) => {
                 inline_style_stack.push(inline_style.clone());
-                inline_style.link = true;
+                inline_style.link = Some(dest_url.to_string());
             }
             Event::End(
                 TagEnd::Strong
@@ -1091,7 +1212,7 @@ fn markdown_layout_job(
             },
             if is_strong {
                 md_text()
-            } else if span.style.link {
+            } else if span.style.link.is_some() {
                 md_link()
             } else {
                 color
@@ -1104,7 +1225,7 @@ fn markdown_layout_job(
         };
         format.expand_bg = if is_code { 1.5 } else { 0.0 };
         format.italics = span.style.emphasis;
-        format.underline = if span.style.link {
+        format.underline = if span.style.link.is_some() {
             Stroke::new(1.0, md_link())
         } else {
             Stroke::NONE
@@ -1120,11 +1241,49 @@ fn markdown_layout_job(
 }
 
 fn render_markdown_text(ui: &mut Ui, spans: &[MarkdownSpan], font_size: f32, color: egui::Color32) {
-    ui.add(
-        egui::Label::new(markdown_layout_job(spans, font_size, color, false))
-            .wrap()
-            .selectable(true),
-    );
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for span in spans {
+            let is_strong = span.style.strong;
+            let text_color = if is_strong {
+                md_text()
+            } else if span.style.link.is_some() {
+                md_link()
+            } else {
+                color
+            };
+            let mut text = RichText::new(&span.text)
+                .size(if span.style.code {
+                    (font_size - 1.0).max(10.0)
+                } else {
+                    font_size
+                })
+                .color(text_color);
+            if span.style.code {
+                text = text.monospace().background_color(md_code_bg());
+            } else if is_strong {
+                text = text.font(theme::markdown_strong_font(font_size));
+            }
+            if span.style.emphasis {
+                text = text.italics();
+            }
+            if span.style.strikethrough {
+                text = text.strikethrough();
+            }
+
+            if let Some(target) = span.style.link.as_deref().filter(|target| {
+                target.starts_with("https://")
+                    || target.starts_with("http://")
+                    || target.starts_with("mailto:")
+            }) {
+                if ui.link(text).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(target));
+                }
+            } else {
+                ui.add(egui::Label::new(text).selectable(true));
+            }
+        }
+    });
 }
 
 fn render_single_markdown_block(
@@ -1132,6 +1291,7 @@ fn render_single_markdown_block(
     block: &MarkdownBlock,
     block_idx: usize,
     base_dir: Option<&Path>,
+    lightbox_id: egui::Id,
 ) {
     match block {
         MarkdownBlock::Heading { level, text } => {
@@ -1288,7 +1448,7 @@ fn render_single_markdown_block(
             render_markdown_table(ui, table);
         }
         MarkdownBlock::Image { url, alt, title } => {
-            render_markdown_image(ui, url, alt, title, base_dir);
+            let _ = render_markdown_image(ui, url, alt, title, base_dir, lightbox_id);
         }
         MarkdownBlock::Rule => {
             ui.add_space(6.0);
@@ -1317,6 +1477,9 @@ pub fn render_markdown_doc(ui: &mut Ui, doc: &mut OpenDocument) {
     };
 
     let page_width = ui.available_width().max(200.0);
+    let lightbox_id = ui
+        .scope_id()
+        .with(("markdown-preview-lightbox", &doc.path, doc.content_hash));
     Frame::new()
         .fill(md_canvas())
         .stroke(Stroke::new(1.0, md_border()))
@@ -1347,11 +1510,18 @@ pub fn render_markdown_doc(ui: &mut Ui, doc: &mut OpenDocument) {
                         continue;
                     }
                 }
-                render_single_markdown_block(ui, block, idx, base_dir.as_deref());
+                render_single_markdown_block(
+                    ui,
+                    block,
+                    idx,
+                    base_dir.as_deref(),
+                    lightbox_id,
+                );
                 let measured_h = (ui.cursor().top() - start_y).max(1.0);
                 cache.block_heights[idx] = Some(measured_h);
             }
         });
+    render_markdown_lightbox(ui.ctx(), lightbox_id);
 }
 
 #[allow(dead_code)]
@@ -1383,7 +1553,10 @@ pub fn markdown_text(source: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{MarkdownBlock, parse_markdown_blocks};
+    use super::{
+        MarkdownBlock, MarkdownImageEntry, markdown_image_cache, parse_markdown_blocks,
+        render_markdown_image, render_markdown_lightbox,
+    };
 
     #[test]
     fn preview_preserves_inline_styles_and_nested_list_depth() {
@@ -1407,7 +1580,92 @@ mod tests {
         assert_eq!((*items[1].1, items[1].2.as_str()), (1, "◦"));
         assert!(items[0].0.iter().any(|span| span.style.strong));
         assert!(items[0].0.iter().any(|span| span.style.code));
-        assert!(items[0].0.iter().any(|span| span.style.link));
+        assert!(
+            items[0]
+                .0
+                .iter()
+                .any(|span| span.style.link.as_deref() == Some("https://example.com"))
+        );
+    }
+
+    #[test]
+    fn double_clicking_embedded_image_opens_and_escape_closes_lightbox() {
+        let ctx = egui::Context::default();
+        let src = "data:image/png;base64,lightbox-test";
+        let cache_key = src.to_string();
+        let lightbox_id = egui::Id::NULL.with("markdown-lightbox-test");
+        markdown_image_cache().lock().unwrap().insert(
+            cache_key.clone(),
+            MarkdownImageEntry::ReadyImage(
+                egui::ColorImage::filled([360, 260], egui::Color32::WHITE),
+                [360.0, 260.0],
+            ),
+        );
+
+        let mut image_rect = None;
+        let mut run_frame = |time: f64, events: Vec<egui::Event>| {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 300.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw_input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    image_rect =
+                        render_markdown_image(ui, src, "", "", None, lightbox_id);
+                });
+                render_markdown_lightbox(ui.ctx(), lightbox_id);
+            });
+            output.textures_delta.clear();
+            image_rect
+        };
+        let center = run_frame(0.0, vec![])
+            .expect("ready image should produce a clickable response")
+            .center();
+        let click = |pressed| egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        run_frame(0.2, vec![egui::Event::PointerMoved(center), click(true)]);
+        run_frame(0.25, vec![click(false)]);
+        run_frame(0.35, vec![egui::Event::PointerMoved(center), click(true)]);
+        run_frame(0.4, vec![click(false)]);
+        assert!(ctx.input(|input| {
+            input
+                .pointer
+                .button_double_clicked(egui::PointerButton::Primary)
+        }));
+        assert!(
+            ctx.data(|data| data
+                .get_temp::<Option<super::MarkdownLightboxImage>>(lightbox_id)
+                .flatten())
+                .is_some()
+        );
+
+        run_frame(
+            0.5,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: Some(egui::Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            ctx.data(|data| data
+                .get_temp::<Option<super::MarkdownLightboxImage>>(lightbox_id)
+                .flatten())
+                .is_none()
+        );
+        markdown_image_cache().lock().unwrap().remove(&cache_key);
     }
 }
 

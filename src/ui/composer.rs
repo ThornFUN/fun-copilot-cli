@@ -11,6 +11,7 @@ use egui::{
 use crate::theme::{self, Icon};
 
 const MAX_TEXTURE_SIDE: u32 = 2048;
+const MAX_COMPOSER_HISTORY: usize = 100;
 static CLIPBOARD_IMAGE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn is_paste_modifier(modifiers: egui::Modifiers) -> bool {
@@ -231,6 +232,9 @@ pub struct ComposerAttachment {
 pub struct ComposerState {
     pub collapsed: bool,
     pub text: String,
+    history: Vec<String>,
+    history_index: Option<usize>,
+    history_draft: String,
     pub attachments: Vec<ComposerAttachment>,
     pub lightbox_id: Option<u64>,
     pub focus_requested: bool,
@@ -258,6 +262,54 @@ pub fn is_previewable_image(path: &Path) -> bool {
 }
 
 impl ComposerState {
+    pub fn remember_submitted_text(&mut self) {
+        let text = self.text.trim();
+        if text.is_empty() {
+            return;
+        }
+        if self.history.last().is_some_and(|last| last == text) {
+            self.history_index = None;
+            self.history_draft.clear();
+            return;
+        }
+        if self.history.len() == MAX_COMPOSER_HISTORY {
+            self.history.remove(0);
+        }
+        self.history.push(text.to_string());
+        self.history_index = None;
+        self.history_draft.clear();
+    }
+
+    fn navigate_history(&mut self, older: bool) -> bool {
+        if older {
+            if self.history.is_empty() {
+                return false;
+            }
+            let index = match self.history_index {
+                Some(0) => return true,
+                Some(index) => index - 1,
+                None => {
+                    self.history_draft.clone_from(&self.text);
+                    self.history.len() - 1
+                }
+            };
+            self.history_index = Some(index);
+            self.text.clone_from(&self.history[index]);
+        } else if let Some(index) = self.history_index {
+            if index + 1 < self.history.len() {
+                self.history_index = Some(index + 1);
+                self.text.clone_from(&self.history[index + 1]);
+            } else {
+                self.history_index = None;
+                self.text.clone_from(&self.history_draft);
+                self.history_draft.clear();
+            }
+        } else {
+            return false;
+        }
+        true
+    }
+
     pub fn desired_height(&self) -> f32 {
         if self.collapsed {
             return if theme::is_mobile_mode() { 38.0 } else { 32.0 };
@@ -353,6 +405,55 @@ impl ComposerState {
         self.slash_selected = 0;
         self.slash_dismissed = false;
         self.last_slash_text.clear();
+        self.history_index = None;
+        self.history_draft.clear();
+    }
+}
+
+fn cursor_is_on_first_line(ctx: &egui::Context, input_id: Id, text: &str) -> bool {
+    let Some(state) = egui::text_edit::TextEditState::load(ctx, input_id) else {
+        return text.is_empty();
+    };
+    let Some(cursor) = state.cursor.char_range() else {
+        return text.is_empty();
+    };
+    !text
+        .chars()
+        .take(cursor.primary.index.into())
+        .any(|character| character == '\n')
+}
+
+pub(super) fn handle_history_navigation(
+    ctx: &egui::Context,
+    state: &mut ComposerState,
+    input_id: Id,
+    input_focused: bool,
+    slash_popup_open: bool,
+) {
+    if !input_focused || slash_popup_open {
+        return;
+    }
+    let at_first_line = cursor_is_on_first_line(ctx, input_id, &state.text);
+    let direction = ctx.input_mut(|input| {
+        if input.events.iter().any(|event| matches!(event, egui::Event::Ime(_))) {
+            return None;
+        }
+        if at_first_line && input.consume_key(egui::Modifiers::NONE, Key::ArrowUp) {
+            Some(true)
+        } else if state.history_index.is_some()
+            && input.consume_key(egui::Modifiers::NONE, Key::ArrowDown)
+        {
+            Some(false)
+        } else {
+            None
+        }
+    });
+    if let Some(older) = direction
+        && state.navigate_history(older)
+    {
+        state.slash_dismissed = false;
+        state.last_slash_text = state.text.clone();
+        move_text_edit_cursor_to_end(ctx, input_id, &state.text);
     }
 }
 
@@ -492,6 +593,13 @@ pub fn render_composer(
             }
         });
     }
+    handle_history_navigation(
+        ui.ctx(),
+        state,
+        input_id,
+        input_had_focus,
+        slash_popup_open,
+    );
 
     let paste_image = (!modal_open)
         .then(|| {
@@ -755,6 +863,7 @@ pub fn render_composer(
     }
 
     if trigger_submit && let Some(payload) = state.build_payload(format_path) {
+        state.remember_submitted_text();
         output.submit_payload = Some(payload);
         state.clear_draft();
     }
@@ -1323,5 +1432,63 @@ mod tests {
         let rev_matches = filter_slash_commands("/review");
         assert_eq!(rev_matches.first().map(|c| c.command.as_str()), Some("/review"));
         assert!(rev_matches.iter().any(|c| c.command == "/security-review"));
+    }
+
+    #[test]
+    fn composer_history_restores_the_draft_after_browsing() {
+        let mut state = ComposerState {
+            history: vec!["first message".to_string(), "second message".to_string()],
+            text: "unsent draft".to_string(),
+            ..Default::default()
+        };
+
+        assert!(state.navigate_history(true));
+        assert_eq!(state.text, "second message");
+        assert!(state.navigate_history(true));
+        assert_eq!(state.text, "first message");
+        assert!(state.navigate_history(true));
+        assert_eq!(state.text, "first message");
+        assert!(state.navigate_history(false));
+        assert_eq!(state.text, "second message");
+        assert!(state.navigate_history(false));
+        assert_eq!(state.text, "unsent draft");
+        assert!(!state.navigate_history(false));
+    }
+
+    #[test]
+    fn arrow_keys_navigate_composer_history() {
+        let ctx = egui::Context::default();
+        let mut state = ComposerState {
+            history: vec!["previous prompt".to_string()],
+            ..Default::default()
+        };
+        let input_id = Id::NULL.with("composer-history-test");
+        let run_key = |state: &mut ComposerState, key| {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(320.0, 200.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw_input, |ui| {
+                handle_history_navigation(&ctx, state, input_id, true, false);
+                ui.label("history test");
+            });
+            output.textures_delta.clear();
+        };
+
+        run_key(&mut state, Key::ArrowUp);
+        assert_eq!(state.text, "previous prompt");
+        run_key(&mut state, Key::ArrowDown);
+        assert!(state.text.is_empty());
+        assert_eq!(state.history_index, None);
     }
 }
