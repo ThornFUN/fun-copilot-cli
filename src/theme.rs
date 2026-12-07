@@ -291,6 +291,7 @@ pub fn apply_theme(context: &Context, mode: ThemeMode) {
     context.set_visuals_of(egui_theme, visuals);
 
     let mut style = (*context.style_of(egui_theme)).clone();
+    style.visuals.text_options.subpixel_binning = false;
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
     style.spacing.scroll.bar_width = 6.0;
@@ -300,12 +301,12 @@ pub fn apply_theme(context: &Context, mode: ThemeMode) {
 pub fn install_system_cjk_font(context: &Context) -> Result<(), String> {
     let mut definitions = egui::FontDefinitions::default();
 
-    // Android Studio New UI default UI font (Inter), falling back to macOS system SF Pro
+    // Prefer the macOS UI font used by Android Studio on this platform; use Inter elsewhere.
     let ui_font_candidates = [
-        "/Applications/Android Studio.app/Contents/jbr/Contents/Home/lib/fonts/Inter-Regular.otf",
+        "/System/Library/Fonts/SFNS.ttf",
         "/Library/Fonts/Inter-Regular.ttf",
         "/Library/Fonts/Inter-Regular.otf",
-        "/System/Library/Fonts/SFNS.ttf",
+        "/Applications/Android Studio.app/Contents/jbr/Contents/Home/lib/fonts/Inter-Regular.otf",
     ];
     for path_str in ui_font_candidates {
         if let Ok(font) = std::fs::read(Path::new(path_str)) {
@@ -340,19 +341,36 @@ pub fn install_system_cjk_font(context: &Context) -> Result<(), String> {
         }
     }
 
-    let cjk_candidates = [
-        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-        "/System/Library/Fonts/PingFang.ttc",
-        "/System/Library/Fonts/STHeiti Light.ttc",
-    ];
+    let mut cjk_candidates = Vec::new();
+    let mut pingfang_assets = std::fs::read_dir(
+        "/System/Library/AssetsV2/com_apple_MobileAsset_Font8",
+    )
+    .into_iter()
+    .flatten()
+    .filter_map(Result::ok)
+    .map(|entry| entry.path().join("AssetData/PingFang.ttc"))
+    .filter(|path| path.is_file())
+    .collect::<Vec<_>>();
+    pingfang_assets.sort();
+    cjk_candidates.extend(pingfang_assets.into_iter().map(|path| (path, 2)));
+    cjk_candidates.extend([
+        (PathBuf::from("/System/Library/Fonts/PingFang.ttc"), 2),
+        (PathBuf::from("/System/Library/Fonts/STHeiti Light.ttc"), 1),
+        (PathBuf::from("/System/Library/Fonts/STHeiti Medium.ttc"), 1),
+        (
+            PathBuf::from("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
+            0,
+        ),
+    ]);
     let mut loaded_cjk = false;
-    for path_str in cjk_candidates {
-        let path = Path::new(path_str);
+    for (path, index) in cjk_candidates {
         if let Ok(font) = std::fs::read(path) {
             let name = "system-cjk".to_string();
+            let mut font_data = egui::FontData::from_owned(font);
+            font_data.index = index;
             definitions
                 .font_data
-                .insert(name.clone(), Arc::new(egui::FontData::from_owned(font)));
+                .insert(name.clone(), Arc::new(font_data));
             for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
                 if let Some(list) = definitions.families.get_mut(&family) {
                     list.push(name.clone());
@@ -848,8 +866,22 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
 
 #[cfg(test)]
 mod tests {
-    use super::{abbreviate_home, install_system_cjk_font, truncate_text_to_width};
+    use super::{abbreviate_home, apply_theme, install_system_cjk_font, truncate_text_to_width};
+    use crate::model::ThemeMode;
     use std::path::Path;
+
+    #[test]
+    fn theme_disables_subpixel_binning_for_crisper_text() {
+        let context = egui::Context::default();
+        apply_theme(&context, ThemeMode::Dark);
+        assert!(
+            !context
+                .style_of(egui::Theme::Dark)
+                .visuals
+                .text_options
+                .subpixel_binning
+        );
+    }
 
     #[test]
     fn truncates_long_text_to_single_line() {
