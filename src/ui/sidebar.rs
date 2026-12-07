@@ -3,8 +3,9 @@ use egui::{
     Sense, Stroke, TextEdit, Ui, vec2,
 };
 
-use crate::model::{ActiveView, Project, Session, SessionStatus};
+use crate::model::{ActiveView, Project, Session};
 use crate::theme::{self, Icon};
+use crate::ui::session_status::{self, RING_SIZE};
 
 #[derive(Debug)]
 pub enum SidebarAction {
@@ -72,13 +73,15 @@ pub fn render_sidebar(
                                     .color(theme::text_primary()),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if icon_action_button(ui, Icon::MessagePlus, "新建会话").clicked() {
+                                if icon_action_button(ui, Icon::MessagePlus, "新建会话").clicked()
+                                {
                                     actions.push(SidebarAction::OpenNewSessionModal(Some(
                                         active_project,
                                     )));
                                 }
                                 ui.add_space(4.0);
-                                if icon_action_button(ui, Icon::FolderPlus, "新建项目").clicked() {
+                                if icon_action_button(ui, Icon::FolderPlus, "新建项目").clicked()
+                                {
                                     actions.push(SidebarAction::OpenNewProjectModal);
                                 }
                             });
@@ -200,21 +203,16 @@ pub fn render_sidebar(
                                 if let Some(drag) = active_drag {
                                     let escape =
                                         ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
-                                    let primary_down =
-                                        ui.ctx().input(|i| i.pointer.primary_down());
+                                    let primary_down = ui.ctx().input(|i| i.pointer.primary_down());
 
                                     if escape {
                                         active_drag = None;
-                                    } else if let Some(pointer) =
-                                        ui.ctx().pointer_interact_pos()
-                                    {
+                                    } else if let Some(pointer) = ui.ctx().pointer_interact_pos() {
                                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                                         match drag {
                                             DragItem::Project { from } => {
-                                                let drop_target = compute_drop_target(
-                                                    &project_rects,
-                                                    pointer.y,
-                                                );
+                                                let drop_target =
+                                                    compute_drop_target(&project_rects, pointer.y);
                                                 if let Some((insert_at, line_y, x_range)) =
                                                     drop_target
                                                 {
@@ -337,7 +335,8 @@ fn render_project_group(
     let row_height = if theme::is_mobile_mode() { 52.0 } else { 46.0 };
     let (rect, response) =
         ui.allocate_exact_size(vec2(row_width, row_height), Sense::click_and_drag());
-    let is_dragging_self = matches!(active_drag, Some(DragItem::Project { from }) if *from == project_idx);
+    let is_dragging_self =
+        matches!(active_drag, Some(DragItem::Project { from }) if *from == project_idx);
 
     let bg = if is_dragging_self {
         theme::accent_bg()
@@ -367,7 +366,12 @@ fn render_project_group(
         ui.scope_id().with(("proj-toggle", project_idx)),
         Sense::click(),
     );
-    theme::paint_chevron(ui.painter(), chevron_center, !collapsed, theme::text_muted());
+    theme::paint_chevron(
+        ui.painter(),
+        chevron_center,
+        !collapsed,
+        theme::text_muted(),
+    );
 
     let folder_rect = egui::Rect::from_center_size(
         egui::pos2(rect.left() + 31.0, rect.top() + 15.0),
@@ -463,7 +467,11 @@ fn render_project_group(
                 session_idx,
                 session,
                 is_active,
-                if force_expand { None } else { Some(active_drag) },
+                if force_expand {
+                    None
+                } else {
+                    Some(active_drag)
+                },
                 actions,
             );
             session_rects.push((project_idx, session_idx, row_rect));
@@ -485,14 +493,8 @@ fn render_session_row(
     actions: &mut Vec<SidebarAction>,
 ) -> egui::Rect {
     let status = session.effective_status();
-    let is_processing = matches!(status, SessionStatus::Processing { .. });
     let mobile = theme::is_mobile_mode();
-    let row_height = match (mobile, is_processing) {
-        (true, true) => 44.0,
-        (true, false) => 38.0,
-        (false, true) => 38.0,
-        (false, false) => 32.0,
-    };
+    let row_height = if mobile { 46.0 } else { 44.0 };
     let indent = 16.0;
     let total_width = ui.available_width();
     let (full_rect, _) = ui.allocate_exact_size(vec2(total_width, row_height), Sense::hover());
@@ -502,7 +504,8 @@ fn render_session_row(
     );
     let response = ui.interact(
         rect,
-        ui.scope_id().with(("session-row", project_idx, session_idx)),
+        ui.scope_id()
+            .with(("session-row", project_idx, session_idx)),
         Sense::click_and_drag(),
     );
 
@@ -533,52 +536,23 @@ fn render_session_row(
         );
     }
 
-    let center_y = rect.top() + 16.0;
-
-    // 1. Status dot
-    let dot_color = match status {
-        SessionStatus::Ready => theme::green(),
-        SessionStatus::Processing { .. } => theme::orange(),
-    };
-    ui.painter()
-        .circle_filled(egui::pos2(rect.left() + 12.0, center_y), 3.5, dot_color);
-
-    // 3. Status badge on right
-    let (badge_text, badge_fg, badge_bg, progress_pct) = match status {
-        SessionStatus::Ready => ("✓ 就绪".to_string(), theme::green(), theme::green_bg(), None),
-        SessionStatus::Processing { progress } => (
-            format!("处理中 {progress}%"),
-            theme::orange(),
-            theme::orange_bg(),
-            Some(progress),
-        ),
-    };
-
-    let badge_font = FontId::proportional(10.5);
-    let badge_galley = ui
-        .painter()
-        .layout_no_wrap(badge_text.clone(), badge_font.clone(), badge_fg);
-    let badge_w = badge_galley.size().x + 12.0;
-    let badge_rect = egui::Rect::from_min_size(
-        egui::pos2(rect.right() - badge_w - 6.0, center_y - 9.0),
-        vec2(badge_w, 18.0),
+    let center_y = rect.center().y;
+    let ring_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.right() - 6.0 - RING_SIZE * 0.5, center_y),
+        vec2(RING_SIZE, RING_SIZE),
     );
-    ui.painter()
-        .rect_filled(badge_rect, CornerRadius::same(9), badge_bg);
-    ui.painter().text(
-        badge_rect.center(),
-        Align2::CENTER_CENTER,
-        badge_text,
-        badge_font,
-        badge_fg,
-    );
+    session_status::paint_status_ring(ui, ring_rect, status);
 
-    // 2. Single-line ellipsized session title (NO mode pills, NO timestamp)
-    let title_left = rect.left() + 24.0;
-    let title_max_w = (badge_rect.left() - title_left - 8.0).max(24.0);
+    // Single-line ellipsized session title (NO mode pills, NO timestamp)
+    let title_left = rect.left() + 10.0;
+    let title_max_w = (ring_rect.left() - title_left - 8.0).max(24.0);
     let title_font = FontId::proportional(12.5);
-    let display_title =
-        theme::truncate_text_to_width(ui.painter(), &session.title, title_font.clone(), title_max_w);
+    let display_title = theme::truncate_text_to_width(
+        ui.painter(),
+        &session.title,
+        title_font.clone(),
+        title_max_w,
+    );
     ui.painter().text(
         egui::pos2(title_left, center_y),
         Align2::LEFT_CENTER,
@@ -590,20 +564,6 @@ fn render_session_row(
             theme::text_secondary()
         },
     );
-
-    // Progress bar for processing sessions
-    if let Some(pct) = progress_pct {
-        let bar_rect = egui::Rect::from_min_max(
-            egui::pos2(rect.left() + 10.0, rect.bottom() - 6.0),
-            egui::pos2(rect.right() - 10.0, rect.bottom() - 3.0),
-        );
-        ui.painter()
-            .rect_filled(bar_rect, CornerRadius::same(2), theme::bg_inset());
-        let fill_w = bar_rect.width() * (f32::from(pct.min(100)) / 100.0);
-        let fill_rect = egui::Rect::from_min_size(bar_rect.min, vec2(fill_w, bar_rect.height()));
-        ui.painter()
-            .rect_filled(fill_rect, CornerRadius::same(2), theme::orange());
-    }
 
     if response.drag_started()
         && let Some(drag_slot) = active_drag

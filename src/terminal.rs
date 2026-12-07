@@ -8,7 +8,259 @@ use std::time::{Duration, Instant};
 use egui::Color32;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-use crate::model::SessionMode;
+use crate::model::{SessionMode, SessionStatus};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Osc94State {
+    Idle,
+    Busy,
+    Paused,
+}
+
+/// Stateful scanner for ConEmu / Windows Terminal / Ghostty `OSC 9;4;<state>[;<progress>]`
+/// progress sequences (`BEL` or `ST` terminated) across arbitrary PTY read chunk boundaries.
+#[derive(Default)]
+pub struct Osc94Scanner {
+    phase: Osc94Phase,
+    payload: Vec<u8>,
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+enum Osc94Phase {
+    #[default]
+    Ground,
+    Esc,
+    OscPayload,
+    OscEsc,
+}
+
+impl Osc94Scanner {
+    pub fn feed(&mut self, bytes: &[u8]) -> Option<Osc94State> {
+        const MAX_OSC_PAYLOAD: usize = 64;
+        let mut latest = None;
+
+        for &b in bytes {
+            match self.phase {
+                Osc94Phase::Ground => {
+                    if b == 0x1b {
+                        self.phase = Osc94Phase::Esc;
+                    }
+                }
+                Osc94Phase::Esc => {
+                    if b == b']' {
+                        self.payload.clear();
+                        self.phase = Osc94Phase::OscPayload;
+                    } else if b == 0x1b {
+                        self.phase = Osc94Phase::Esc;
+                    } else {
+                        self.phase = Osc94Phase::Ground;
+                    }
+                }
+                Osc94Phase::OscPayload => {
+                    if b == 0x07 {
+                        if let Some(state) = parse_osc94_payload(&self.payload) {
+                            latest = Some(state);
+                        }
+                        self.payload.clear();
+                        self.phase = Osc94Phase::Ground;
+                    } else if b == 0x1b {
+                        self.phase = Osc94Phase::OscEsc;
+                    } else if self.payload.len() < MAX_OSC_PAYLOAD {
+                        self.payload.push(b);
+                    }
+                }
+                Osc94Phase::OscEsc => {
+                    if b == b'\\' {
+                        if let Some(state) = parse_osc94_payload(&self.payload) {
+                            latest = Some(state);
+                        }
+                        self.payload.clear();
+                        self.phase = Osc94Phase::Ground;
+                    } else if b == b']' {
+                        self.payload.clear();
+                        self.phase = Osc94Phase::OscPayload;
+                    } else if b == 0x1b {
+                        self.phase = Osc94Phase::Esc;
+                    } else {
+                        self.payload.clear();
+                        self.phase = Osc94Phase::Ground;
+                    }
+                }
+            }
+        }
+
+        latest
+    }
+}
+
+fn parse_osc94_payload(payload: &[u8]) -> Option<Osc94State> {
+    let text = std::str::from_utf8(payload).ok()?;
+    let rest = text.strip_prefix("9;4;")?;
+    let state_str = rest.split(';').next()?.trim();
+    match state_str {
+        "0" | "2" => Some(Osc94State::Idle),
+        "1" | "3" => Some(Osc94State::Busy),
+        "4" => Some(Osc94State::Paused),
+        _ => None,
+    }
+}
+
+/// Detects whether the live terminal screen is currently showing an interactive
+/// Copilot CLI / TUI selection or confirmation prompt (numbered permission menus,
+/// `ask_user` / MCP elicitation forms, freeform input prompts, URL / auth approvals,
+/// plan approval dialogs, multi-select lists, etc.).
+pub fn detect_selecting_prompt_from_lines(lines: &[String]) -> bool {
+    if crate::ui::mobile_ui::detect_prompt_menu_from_lines(lines).is_some() {
+        return true;
+    }
+
+    let non_empty: Vec<&str> = lines
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return false;
+    }
+
+    let tail_start = non_empty.len().saturating_sub(20);
+    let tail = &non_empty[tail_start..];
+    let footer_match = tail
+        .iter()
+        .rev()
+        .take(8)
+        .find_map(|line| classify_selection_footer_line(line));
+    let Some(footer_kind) = footer_match else {
+        return false;
+    };
+
+    // High-confidence blocking dialog footers (e.g. `enter accept · ctrl+d decline · esc cancel`,
+    // `enter to submit · esc to cancel`, `enter Allow · esc Deny`, `enter open · esc cancel`)
+    // can appear on freeform text / URL / auth dialogs that have no list pointer.
+    if footer_kind == SelectionFooterKind::StrongBlockingDialog && tail.len() >= 2 {
+        return true;
+    }
+
+    // For navigation/list footers, confirm there is an active pointer, checkbox, or prompt
+    // header above the footer so stray text in chat logs never triggers Selecting.
+    tail.iter().any(|line| {
+        let stripped = line
+            .trim_start_matches(['│', '┃', '║', ' '])
+            .trim_end_matches(['│', '┃', '║', ' ']);
+        let has_pointer = stripped.starts_with("❯ ")
+            || stripped.starts_with("› ")
+            || stripped.starts_with("▸ ")
+            || stripped.starts_with("▶ ")
+            || stripped.starts_with("● ")
+            || stripped.starts_with("◉ ")
+            || stripped.starts_with("○ ")
+            || stripped.starts_with("◯ ")
+            || stripped.starts_with("> ")
+            || stripped.starts_with("☐ ")
+            || stripped.starts_with("☑ ")
+            || stripped.starts_with("✓ ")
+            || stripped.starts_with("• ")
+            || stripped.starts_with("[ ] ")
+            || stripped.starts_with("[x] ")
+            || stripped.starts_with("[X] ");
+        let is_prompt_header = stripped.contains("needs information")
+            || stripped.contains("Do you want")
+            || stripped.contains("Do you trust")
+            || stripped.contains("Allow ")
+            || stripped.contains("Confirm ")
+            || stripped.contains("Select ")
+            || stripped.contains("Choose ")
+            || stripped.contains("Requested by")
+            || stripped.contains("Type here...");
+        has_pointer || is_prompt_header
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectionFooterKind {
+    ListNavigation,
+    StrongBlockingDialog,
+}
+
+fn classify_selection_footer_line(line: &str) -> Option<SelectionFooterKind> {
+    let lower = line.to_lowercase();
+    // Never match Copilot CLI's normal idle composer status bar.
+    if lower.contains("switch mode") || (lower.contains("/ commands") && lower.contains("? help")) {
+        return None;
+    }
+
+    let has_esc = lower.contains("esc");
+    let has_enter = lower.contains("enter");
+
+    // Elicitation / ask_user form footer (`ctrl+d decline`) or explicit blocking confirmation
+    // (`enter to submit · esc to cancel`, `enter Allow · esc Deny`, `enter open · esc cancel`,
+    // `enter to authenticate · esc to cancel`, `enter Save · esc Discard`).
+    let has_strong_confirm_action = lower.contains("decline")
+        || lower.contains("accept")
+        || lower.contains("confirm")
+        || lower.contains("submit")
+        || lower.contains("allow")
+        || lower.contains("deny")
+        || lower.contains("authenticate")
+        || lower.contains("discard")
+        || (lower.contains("open") && lower.contains("cancel"))
+        || (lower.contains("save") && lower.contains("cancel"));
+    if (lower.contains("ctrl+d") && lower.contains("decline"))
+        || (has_enter && has_esc && has_strong_confirm_action)
+    {
+        return Some(SelectionFooterKind::StrongBlockingDialog);
+    }
+
+    let has_nav = lower.contains("↑/↓")
+        || lower.contains("↑↓")
+        || lower.contains("up/down")
+        || lower.contains("←/→")
+        || lower.contains("← →")
+        || lower.contains("left/right");
+    let has_action = lower.contains("select")
+        || lower.contains("accept")
+        || lower.contains("confirm")
+        || lower.contains("choose")
+        || lower.contains("decline")
+        || lower.contains("navigate")
+        || lower.contains(" nav")
+        || lower.contains("toggle")
+        || lower.contains("submit")
+        || lower.contains("edit")
+        || lower.contains("configure");
+
+    if (has_nav && has_action) || (has_enter && has_esc && has_action) {
+        return Some(SelectionFooterKind::ListNavigation);
+    }
+
+    // Number-range action footers such as `1-3 to authenticate · esc to cancel`
+    // or `1-3 to delete · esc to cancel`.
+    if has_esc
+        && (lower.contains("to authenticate") || lower.contains("to delete"))
+        && lower.contains("1-")
+    {
+        return Some(SelectionFooterKind::ListNavigation);
+    }
+
+    None
+}
+
+/// Detects whether the live terminal screen is currently rendering the Copilot CLI TUI
+/// (as opposed to a plain shell). When Copilot CLI is active and `OSC 9;4` is `Idle`,
+/// background TUI redraws (e.g. MCP connection updates, status bar refreshes, resize
+/// repaints) must not trigger the PTY-bytes `is_active()` heuristic as `Processing`.
+pub fn detect_copilot_tui_from_lines(lines: &[String]) -> bool {
+    lines.iter().rev().take(12).any(|line| {
+        let lower = line.to_lowercase();
+        lower.contains("shift+tab switch mode")
+            || lower.contains("type @ to mention")
+            || (lower.contains("shift+tab") && lower.contains("plan"))
+            || (lower.contains("/ commands") && lower.contains("? help"))
+            || (lower.contains("@ files") && lower.contains("# issues"))
+            || lower.contains("ctrl+c to exit")
+            || lower.contains("ctrl+t") && lower.contains("reasoning")
+    })
+}
 
 pub struct TerminalSession {
     master: Box<dyn MasterPty + Send>,
@@ -17,6 +269,12 @@ pub struct TerminalSession {
     reader: Receiver<Vec<u8>>,
     parser: vt100::Parser,
     query_tail: Vec<u8>,
+    osc94_scanner: Osc94Scanner,
+    osc94_state: Osc94State,
+    last_osc94_at: Option<Instant>,
+    last_interrupt_at: Option<Instant>,
+    has_selecting_prompt: bool,
+    is_copilot_tui_active: bool,
     color_scheme_reporting: bool,
     size: (u16, u16),
     started_at: Instant,
@@ -46,6 +304,7 @@ impl TerminalSession {
             command.cwd(directory);
         }
         command.env("TERM", "xterm-256color");
+        command.env("TERM_PROGRAM", "ghostty");
         command.env("COLORTERM", "truecolor");
         let colorfgbg = match effective_terminal_theme() {
             crate::model::ThemeMode::Dark => "15;0",
@@ -98,6 +357,12 @@ impl TerminalSession {
                 2_000,
             ),
             query_tail: Vec::new(),
+            osc94_scanner: Osc94Scanner::default(),
+            osc94_state: Osc94State::Idle,
+            last_osc94_at: None,
+            last_interrupt_at: None,
+            has_selecting_prompt: false,
+            is_copilot_tui_active: false,
             color_scheme_reporting: false,
             size: (size.cols, size.rows),
             started_at: Instant::now(),
@@ -135,11 +400,15 @@ impl TerminalSession {
     pub fn poll(&mut self) -> Result<bool, String> {
         const MAX_POLL_BYTES_PER_FRAME: usize = 256 * 1024;
         let mut bytes_received = 0usize;
+        let mut osc94_update = None;
         while bytes_received < MAX_POLL_BYTES_PER_FRAME {
             let Ok(bytes) = self.reader.try_recv() else {
                 break;
             };
             bytes_received += bytes.len();
+            if let Some(state) = self.osc94_scanner.feed(&bytes) {
+                osc94_update = Some(state);
+            }
             self.parser.process(&bytes);
             let cursor_pos = self.parser.screen().cursor_position();
             let replies = extract_terminal_query_responses(
@@ -159,6 +428,13 @@ impl TerminalSession {
         let received = bytes_received > 0;
 
         let now = Instant::now();
+        if let Some(state) = osc94_update {
+            self.osc94_state = state;
+            self.last_osc94_at = Some(now);
+        }
+        if received {
+            self.refresh_selecting_prompt();
+        }
         // Only treat output as "Processing" when a command/prompt has been submitted (Enter)
         // and the user is not currently typing interactive characters (whose echo should stay Ready).
         let typing_after_submit = match (self.last_typing_at, self.last_submit_at) {
@@ -189,8 +465,25 @@ impl TerminalSession {
         {
             self.exit_status = Some(status.to_string());
             self.active_since = None;
+            self.osc94_state = Osc94State::Idle;
+            self.has_selecting_prompt = false;
+            self.is_copilot_tui_active = false;
         }
         Ok(received)
+    }
+
+    fn refresh_selecting_prompt(&mut self) {
+        let saved_scrollback = self.parser.screen().scrollback();
+        if saved_scrollback > 0 {
+            self.parser.screen_mut().set_scrollback(0);
+        }
+        let rows = self.size.1;
+        let lines: Vec<String> = (0..rows).map(|r| self.row_text(r)).collect();
+        if saved_scrollback > 0 {
+            self.parser.screen_mut().set_scrollback(saved_scrollback);
+        }
+        self.has_selecting_prompt = detect_selecting_prompt_from_lines(&lines);
+        self.is_copilot_tui_active = detect_copilot_tui_from_lines(&lines);
     }
 
     pub fn is_active(&self) -> bool {
@@ -203,13 +496,58 @@ impl TerminalSession {
                 .is_some_and(|t| t.elapsed() < Duration::from_millis(1_500))
     }
 
-    pub fn activity_progress(&self) -> u8 {
-        let Some(since) = self.active_since else {
-            return 100;
-        };
-        let elapsed_ms = since.elapsed().as_millis() as u64;
-        let pct = 18 + ((elapsed_ms / 180) % 76);
-        pct.min(95) as u8
+    pub fn session_status(&self) -> SessionStatus {
+        if self.exit_status.is_some() {
+            return SessionStatus::Ready;
+        }
+        if self.has_selecting_prompt {
+            return SessionStatus::Selecting;
+        }
+        match self.osc94_state {
+            Osc94State::Paused => return SessionStatus::Selecting,
+            Osc94State::Busy => {
+                // If user sent Ctrl+C and Copilot hasn't refreshed its ~5s OSC 9;4 heartbeat
+                // within 6s, assume the process was interrupted without emitting 9;4;0.
+                if let Some(int_at) = self.last_interrupt_at
+                    && self.last_osc94_at.is_none_or(|osc_at| int_at > osc_at)
+                    && int_at.elapsed() >= Duration::from_secs(6)
+                {
+                    return SessionStatus::Ready;
+                }
+                const BUSY_STALE_TIMEOUT: Duration = Duration::from_secs(30);
+                let fresh_osc = self
+                    .last_osc94_at
+                    .is_some_and(|t| t.elapsed() < BUSY_STALE_TIMEOUT);
+                let fresh_output = self
+                    .last_output_at
+                    .is_some_and(|t| t.elapsed() < BUSY_STALE_TIMEOUT);
+                return if fresh_osc || fresh_output {
+                    SessionStatus::Processing
+                } else {
+                    SessionStatus::Ready
+                };
+            }
+            Osc94State::Idle => {
+                // Inside Copilot CLI's TUI, OSC 9;4 is the authoritative busy signal:
+                // background status/MCP/git redraws while idle must stay Ready even before
+                // the first prompt has ever emitted an OSC 9;4 sequence.
+                if self.is_copilot_tui_active {
+                    return SessionStatus::Ready;
+                }
+                // If OSC 9;4;0 explicitly cleared this turn after the last submit, trust it.
+                // Otherwise (e.g. plain shell or after exiting Copilot CLI), fall back to is_active().
+                if let (Some(osc_at), Some(sub_at)) = (self.last_osc94_at, self.last_submit_at)
+                    && osc_at >= sub_at
+                {
+                    return SessionStatus::Ready;
+                }
+            }
+        }
+        if self.is_active() {
+            SessionStatus::Processing
+        } else {
+            SessionStatus::Ready
+        }
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), String> {
@@ -232,6 +570,7 @@ impl TerminalSession {
             NonZeroU16::new(cols).expect("PTY columns are non-zero"),
         );
         self.size = (cols, rows);
+        self.refresh_selecting_prompt();
         Ok(())
     }
 
@@ -240,6 +579,9 @@ impl TerminalSession {
             self.parser.screen_mut().set_scrollback(0);
         }
         let now = Instant::now();
+        if bytes.contains(&0x03) {
+            self.last_interrupt_at = Some(now);
+        }
         if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
             self.last_submit_at = Some(now);
         } else if !bytes.is_empty() {
@@ -998,11 +1340,133 @@ mod tests {
     use egui::{Color32, Key, Modifiers};
 
     use super::{
-        TerminalSession, build_copilot_launch_command, build_selection_delete_bytes,
-        encode_mouse_event, extract_terminal_query_responses, terminal_cell_style,
-        terminal_key_bytes,
+        Osc94Scanner, Osc94State, TerminalSession, build_copilot_launch_command,
+        build_selection_delete_bytes, detect_copilot_tui_from_lines,
+        detect_selecting_prompt_from_lines, encode_mouse_event, extract_terminal_query_responses,
+        terminal_cell_style, terminal_key_bytes,
     };
     use crate::model::SessionMode;
+
+    #[test]
+    fn detects_ask_user_unnumbered_selection_prompt_and_ignores_idle_prompt() {
+        let ask_user_screen: Vec<String> = vec![
+            "────────────────────────────────────────────────────────".into(),
+            "Copilot needs information.".into(),
+            "为了按你的目标制定计划，请先选产品方向和首发平台。".into(),
+            "".into(),
+            "软件类型  首发平台  核心需求".into(),
+            "".into(),
+            "软件类型：".into(),
+            "❯ 问卷调研：创建问卷、收集回答、查看统计".into(),
+            "  研究工作台：收集资料、整理分析、输出报告".into(),
+            "  其他，请说明".into(),
+            "  Other (type your answer)".into(),
+            "".into(),
+            "↑/↓ select · enter accept · tab next · ctrl+d decline · esc cancel".into(),
+            "────────────────────────────────────────────────────────".into(),
+        ];
+        assert!(detect_selecting_prompt_from_lines(&ask_user_screen));
+
+        let idle_screen: Vec<String> = vec![
+            "Done! Everything is updated.".into(),
+            "────────────────────────────────────────────────────────".into(),
+            "❯  Type @ to mention files, # for issues/PRs, / for commands".into(),
+            "────────────────────────────────────────────────────────".into(),
+            " shift+tab switch mode · ctrl+c to exit".into(),
+        ];
+        assert!(!detect_selecting_prompt_from_lines(&idle_screen));
+        assert!(detect_copilot_tui_from_lines(&idle_screen));
+
+        let plain_shell: Vec<String> = vec![
+            "sm4884@mac wave-native % cargo build".into(),
+            "   Compiling fun-copilot-cli v0.1.1".into(),
+        ];
+        assert!(!detect_copilot_tui_from_lines(&plain_shell));
+
+        let numbered_permission: Vec<String> = vec![
+            "Allow running command `cargo test`?".into(),
+            "❯ 1. Yes".into(),
+            "  2. Yes, and approve for this session".into(),
+            "  3. No".into(),
+        ];
+        assert!(detect_selecting_prompt_from_lines(&numbered_permission));
+
+        let multiselect_with_status_footer: Vec<String> = vec![
+            "Select target platforms:".into(),
+            "❯ ☑ macOS".into(),
+            "  ☐ Windows".into(),
+            "  ☐ Linux".into(),
+            "↑/↓ navigate · space toggle · enter submit · esc cancel".into(),
+            "────────────────────────────────────────────────────────".into(),
+            "~/AIProjects/aaaaaa [main]".into(),
+            "claude-sonnet-4 · 12% context".into(),
+        ];
+        assert!(detect_selecting_prompt_from_lines(
+            &multiselect_with_status_footer
+        ));
+
+        // Freeform MCP elicitation / ask_user text input (no list pointer, custom server name)
+        let freeform_elicitation: Vec<String> = vec![
+            "GitHub needs information.".into(),
+            "Enter the target repository name:".into(),
+            "│ my-repo█".into(),
+            "enter accept · ctrl+d decline · esc cancel".into(),
+        ];
+        assert!(detect_selecting_prompt_from_lines(&freeform_elicitation));
+
+        // URL / OAuth confirmation dialog
+        let url_open_dialog: Vec<String> = vec![
+            "Open browser to authenticate with Figma?".into(),
+            "https://www.figma.com/oauth".into(),
+            "enter open · esc cancel".into(),
+        ];
+        assert!(detect_selecting_prompt_from_lines(&url_open_dialog));
+
+        // Direct Allow / Deny confirmation popup
+        let allow_deny_dialog: Vec<String> = vec![
+            "bash: npm install".into(),
+            "Requested by agent".into(),
+            "enter Allow · esc Deny".into(),
+        ];
+        assert!(detect_selecting_prompt_from_lines(&allow_deny_dialog));
+
+        // Horizontal arrow selector + Copilot's ✓/• checkbox glyphs
+        let horizontal_and_check_list: Vec<String> = vec![
+            "Select an IDE workspace to connect to:".into(),
+            "✓ wave-native".into(),
+            "• other-workspace".into(),
+            "←/→ to navigate · enter to select · esc to cancel".into(),
+        ];
+        assert!(detect_selecting_prompt_from_lines(
+            &horizontal_and_check_list
+        ));
+    }
+
+    #[test]
+    fn parses_osc_9_4_progress_sequences_across_chunks() {
+        let mut scanner = Osc94Scanner::default();
+
+        // Non-9;4 OSC sequences (e.g. window title) are ignored
+        assert_eq!(scanner.feed(b"\x1b]0;GitHub Copilot\x07"), None);
+
+        // BEL-terminated indeterminate busy (Copilot CLI processing)
+        assert_eq!(scanner.feed(b"hello\x1b]9;4;3;0\x07world"), Some(Osc94State::Busy));
+
+        // ST-terminated cleared (Copilot CLI ready)
+        assert_eq!(scanner.feed(b"\x1b]9;4;0;0\x1b\\"), Some(Osc94State::Idle));
+
+        // Split across multiple PTY read chunks
+        assert_eq!(scanner.feed(b"prefix\x1b]9;"), None);
+        assert_eq!(scanner.feed(b"4;4;50"), None);
+        assert_eq!(scanner.feed(b"\x1b"), None);
+        assert_eq!(scanner.feed(b"\\suffix"), Some(Osc94State::Paused));
+
+        // Multiple sequences in one chunk yield the latest state
+        assert_eq!(
+            scanner.feed(b"\x1b]9;4;1;40\x07\x1b]9;4;0;0\x07"),
+            Some(Osc94State::Idle)
+        );
+    }
 
     #[test]
     fn builds_copilot_command_with_mode_flags_and_escaped_prompt() {

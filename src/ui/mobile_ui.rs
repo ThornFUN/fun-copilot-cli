@@ -9,11 +9,12 @@ use egui::{
     TextureHandle, TextureId, Ui, Vec2, ViewportId, epaint, pos2, vec2,
 };
 
-use crate::model::{ActiveView, Project, SessionStatus, ThemeMode, WorkspaceState};
+use crate::model::{ActiveView, Project, ThemeMode, WorkspaceState};
 use crate::terminal::TerminalSession;
 use crate::theme;
 use crate::ui::composer::{self, ComposerState};
 use crate::ui::mobile_ime::{self, ImeEvent, MobileImeState};
+use crate::ui::session_status::{self, RING_SIZE};
 use crate::ui::terminal_view;
 
 pub const TARGET_PHONE_WIDTH: f32 = 390.0;
@@ -1342,13 +1343,7 @@ pub fn render_mobile_drawer(
                                     for (s_idx, session) in project.sessions.iter().enumerate() {
                                         let is_active_sess =
                                             is_active_proj && project.active_session == s_idx;
-                                        let (dot_color, status_text) =
-                                            match session.effective_status() {
-                                                SessionStatus::Ready => (theme::green(), "就绪"),
-                                                SessionStatus::Processing { progress } => {
-                                                    (theme::orange(), if progress > 0 { "处理中" } else { "运行中" })
-                                                }
-                                            };
+                                        let status = session.effective_status();
 
                                         ui.horizontal(|ui| {
                                             ui.add_space(16.0);
@@ -1363,38 +1358,13 @@ pub fn render_mobile_drawer(
                                             } else {
                                                 theme::text_primary()
                                             };
-                                            let sub_fg = if is_active_sess {
-                                                Color32::from_white_alpha(210)
-                                            } else {
-                                                theme::text_muted()
-                                            };
                                             let mut job = egui::text::LayoutJob::default();
-                                            job.append(
-                                                "● ",
-                                                0.0,
-                                                egui::TextFormat::simple(
-                                                    FontId::proportional(13.0),
-                                                    if is_active_sess {
-                                                        Color32::WHITE
-                                                    } else {
-                                                        dot_color
-                                                    },
-                                                ),
-                                            );
                                             job.append(
                                                 &session.title,
                                                 0.0,
                                                 egui::TextFormat::simple(
                                                     FontId::proportional(16.0),
                                                     fg,
-                                                ),
-                                            );
-                                            job.append(
-                                                &format!("   {status_text}"),
-                                                0.0,
-                                                egui::TextFormat::simple(
-                                                    FontId::proportional(13.5),
-                                                    sub_fg,
                                                 ),
                                             );
                                             if ui
@@ -1412,7 +1382,10 @@ pub fn render_mobile_drawer(
                                                         .corner_radius(CornerRadius::same(
                                                             theme::RADIUS_MD,
                                                         ))
-                                                        .min_size(vec2(sess_w, 46.0)),
+                                                        .min_size(vec2(
+                                                            (sess_w - RING_SIZE - 8.0).max(100.0),
+                                                            46.0,
+                                                        )),
                                                 )
                                                 .clicked()
                                             {
@@ -1422,6 +1395,18 @@ pub fn render_mobile_drawer(
                                                 });
                                                 close_drawer = true;
                                             }
+                                            let (ring_slot, _) = ui.allocate_exact_size(
+                                                vec2(RING_SIZE, 46.0),
+                                                Sense::hover(),
+                                            );
+                                            session_status::paint_status_ring(
+                                                ui,
+                                                Rect::from_center_size(
+                                                    ring_slot.center(),
+                                                    vec2(RING_SIZE, RING_SIZE),
+                                                ),
+                                                status,
+                                            );
                                         });
                                     }
                                 }

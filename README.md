@@ -8,7 +8,7 @@
 
 ## 核心特性
 
-- **多项目与多会话工作台**：左侧可折叠项目分组（支持 `⌘B` 折叠、拖拽排序、实时搜索、Ready/Processing 状态指示与进度条），切换项目自动同步 Terminal / Git / Files，状态持久化至 `~/.config/fun-copilot-cli/workspace.json`。
+- **多项目与多会话工作台**：左侧可折叠项目分组（支持 `⌘B` 折叠、拖拽排序、实时搜索、基于 Copilot CLI `OSC 9;4` 进度信号与交互菜单检测的三态圆环状态指示：就绪 / 处理中 / 选择中），切换项目自动同步 Terminal / Git / Files，状态持久化至 `~/.config/fun-copilot-cli/workspace.json`。
 - **交互式 PTY 终端与多模态输入栏**：
   - 基于 `portable-pty` + `vt100` 的真实本地 Shell，完整支持 ANSI 色彩、`⌘F` 终端内搜索、`⌘+Click` 链接与文件路径跳转、右键智能粘贴（自动导出剪贴板 PNG/TIFF 截图）及文件拖放。
   - 底部豆包风格多模态输入栏，支持截图缩略图预览、文件标签 Chip、Lightbox 放大查看，以及 `/` 斜杠指令自动补全（内置 41 个 Copilot CLI 常用命令并自动发现 `~/.copilot/skills` 自定义 Skills）。
@@ -92,7 +92,7 @@ cargo build --release
 ## macOS 打包（`.app` 与 `.dmg`）
 
 ```sh
-# 生成 dist/fun-copilot-cli.app 与 dist/fun-copilot-cli-0.1.0-macos.dmg
+# 生成 dist/fun-copilot-cli.app 与 dist/fun-copilot-cli-0.1.2-macos.dmg
 ./scripts/package-macos.sh
 
 # 打包并直接安装至 /Applications/fun-copilot-cli.app

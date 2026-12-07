@@ -5,5 +5,6 @@ pub mod macos_ime;
 pub mod mobile_ime;
 pub mod mobile_ui;
 pub mod modals;
+pub mod session_status;
 pub mod sidebar;
 pub mod terminal_view;

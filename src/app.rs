@@ -1291,7 +1291,8 @@ impl eframe::App for AgentConsoleApp {
                 }
                 if matches!(
                     session.effective_status(),
-                    crate::model::SessionStatus::Processing { .. }
+                    crate::model::SessionStatus::Processing
+                        | crate::model::SessionStatus::Selecting
                 ) {
                     any_processing = true;
                 }

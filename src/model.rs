@@ -48,15 +48,14 @@ impl Default for SessionMode {
 pub enum SessionStatus {
     #[default]
     Ready,
-    Processing {
-        progress: u8,
-    },
+    Processing,
+    Selecting,
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct Session {
     pub title: String,
-    #[serde(default)]
+    #[serde(skip)]
     pub status: SessionStatus,
     #[serde(default)]
     pub mode: SessionMode,
@@ -81,12 +80,8 @@ impl Session {
     }
 
     pub fn effective_status(&self) -> SessionStatus {
-        if let Some(terminal) = &self.terminal
-            && terminal.is_active()
-        {
-            return SessionStatus::Processing {
-                progress: terminal.activity_progress(),
-            };
+        if let Some(terminal) = &self.terminal {
+            return terminal.session_status();
         }
         self.status
     }

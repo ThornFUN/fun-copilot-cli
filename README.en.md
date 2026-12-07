@@ -6,7 +6,7 @@ A native Rust (`eframe` / `egui`) desktop & mobile-portrait workbench built arou
 
 ## Highlights
 
-- **Multi-Project & Session Sidebar**: Collapsible project groups with live ready/processing badges, drag-and-drop session reordering, instant search, collapsible sidebar (`Cmd+B`), and automatic persistence to `~/.config/fun-copilot-cli/workspace.json`.
+- **Multi-Project & Session Sidebar**: Collapsible project groups with live 3-state ring indicators (Ready / Processing / Selecting) driven by Copilot CLI `OSC 9;4` terminal progress signals and interactive prompt detection, drag-and-drop session reordering, instant search, collapsible sidebar (`Cmd+B`), and automatic persistence to `~/.config/fun-copilot-cli/workspace.json`.
 - **Interactive PTY Terminal & Multimodal Composer**:
   - Real local PTY shell (`portable-pty` + `vt100`) with full ANSI colors, `Cmd+F` search, `Cmd+Click` URL/file jump, right-click clipboard paste (including PNG/TIFF screenshot auto-export), and file drag-and-drop.
   - Bottom multimodal composer with screenshot thumbnails, file chips, Lightbox image preview, and `/` slash-command autocomplete (built-in Copilot CLI commands + automatic `~/.copilot/skills` discovery).
@@ -86,7 +86,7 @@ cargo build --release
 ## macOS Packaging (`.app` & `.dmg`)
 
 ```sh
-# Build dist/fun-copilot-cli.app and dist/fun-copilot-cli-0.1.0-macos.dmg
+# Build dist/fun-copilot-cli.app and dist/fun-copilot-cli-0.1.2-macos.dmg
 ./scripts/package-macos.sh
 
 # Build and install directly to /Applications/fun-copilot-cli.app
