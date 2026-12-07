@@ -402,11 +402,39 @@ pub fn install_system_cjk_font(context: &Context) -> Result<(), String> {
         }
     }
 
+    let strong_font_candidates = [
+        "/Applications/Android Studio.app/Contents/jbr/Contents/Home/lib/fonts/Inter-SemiBold.otf",
+        "/Library/Fonts/Inter-SemiBold.otf",
+        "/Library/Fonts/Inter-SemiBold.ttf",
+    ];
+    let mut strong_family = Vec::new();
+    for path_str in strong_font_candidates {
+        if let Ok(font) = std::fs::read(Path::new(path_str)) {
+            let name = "markdown-strong-font".to_string();
+            definitions
+                .font_data
+                .insert(name.clone(), Arc::new(egui::FontData::from_owned(font)));
+            strong_family.push(name);
+            break;
+        }
+    }
+    if let Some(proportional) = definitions.families.get(&egui::FontFamily::Proportional) {
+        strong_family.extend(proportional.iter().cloned());
+    }
+    definitions.families.insert(
+        egui::FontFamily::Name(Arc::from("markdown-strong")),
+        strong_family,
+    );
+
     context.set_fonts(definitions);
     if !loaded_cjk {
         return Err("未能加载系统中文字体，中文可能显示异常".to_string());
     }
     Ok(())
+}
+
+pub fn markdown_strong_font(size: f32) -> FontId {
+    FontId::new(size, egui::FontFamily::Name(Arc::from("markdown-strong")))
 }
 
 pub fn truncate_text_to_width(

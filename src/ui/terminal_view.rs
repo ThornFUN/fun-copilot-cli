@@ -1697,6 +1697,7 @@ fn handle_terminal_input(
     let events = ctx.input(|input| input.events.clone());
     let mut ime_handled_in_frame = false;
     let mut paste_handled_in_frame = false;
+    let mut paste_image_handled = false;
     let mut pasted_image: Option<PathBuf> = None;
 
     for event in events {
@@ -1760,6 +1761,14 @@ fn handle_terminal_input(
                     let _ = term.send_paste(&text);
                 }
             }
+            egui::Event::PasteImage(image) => {
+                paste_handled_in_frame = true;
+                paste_image_handled = true;
+                match composer::save_egui_image_to_temp_png(&image) {
+                    Ok(path) => pasted_image = Some(path),
+                    Err(error) => eprintln!("{error}"),
+                }
+            }
             egui::Event::Key {
                 key,
                 pressed: true,
@@ -1797,6 +1806,9 @@ fn handle_terminal_input(
             }
             _ => {}
         }
+    }
+    if pasted_image.is_some() || paste_image_handled {
+        composer::consume_paste_events(ctx);
     }
     pasted_image
 }
@@ -1851,6 +1863,9 @@ fn paste_clipboard_into_terminal(
     term: &mut terminal::TerminalSession,
     selection: &mut Option<TerminalSelection>,
 ) -> Option<PathBuf> {
+    if let Some(image_path) = save_system_clipboard_image_to_temp_png() {
+        return Some(image_path);
+    }
     if let Some(text) = read_system_clipboard_text().filter(|t| !t.is_empty()) {
         if let Some(sel) = selection.take()
             && let Some(bytes) = term.selection_delete_bytes(sel.anchor, sel.head)
@@ -1860,7 +1875,7 @@ fn paste_clipboard_into_terminal(
         let _ = term.send_paste(&text);
         return None;
     }
-    save_system_clipboard_image_to_temp_png()
+    None
 }
 
 pub(crate) fn format_terminal_file_path(path: &std::path::Path) -> String {
@@ -1884,19 +1899,8 @@ fn format_dropped_file_paths(paths: &[std::path::PathBuf]) -> String {
         .join(" ")
 }
 
-fn next_clipboard_image_temp_path() -> std::path::PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("copilot-paste-{ts}-{seq}.png"))
-}
-
 fn save_system_clipboard_image_to_temp_png() -> Option<std::path::PathBuf> {
-    let out_path = next_clipboard_image_temp_path();
+    let out_path = composer::next_clipboard_image_temp_path();
 
     #[cfg(target_os = "macos")]
     {
@@ -2152,7 +2156,8 @@ fn is_copilot_footer_line(line: &str) -> bool {
 }
 
 fn is_copilot_header_line(line: &str) -> bool {
-    line.contains("Run on:")
+    line.contains("Session:")
+        || line.contains("Run on:")
         || line.contains("ctrl+e")
         || line.contains("change environment")
         || line.contains("[⎇")
@@ -2384,6 +2389,21 @@ mod tests {
         .map(String::from)
         .collect();
         assert_eq!(detect_tui_prompt_box(&shaded_bar), Some(2..3));
+
+        // Current Copilot CLI displays a Session row above the shaded input box.
+        let session_header_shaded_box: Vec<String> = [
+            " ~/AIProjects/rustyfiles",
+            " Session: 1.13 AIC used · YOLO",
+            "┃ ",
+            " Autopilot · Allow All · ◉ Working   GPT-6 Luna · Medium · (21%)",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(
+            detect_tui_prompt_box(&session_header_shaded_box),
+            Some(2..3)
+        );
 
         // Shaded bar without header row still hides only the left-bar prompt row
         let shaded_bar_no_header: Vec<String> = [

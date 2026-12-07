@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use egui::{
     Align, Align2, Area, Color32, ColorImage, CornerRadius, FontId, Frame, Id, Key, Layout, Margin,
@@ -10,6 +11,68 @@ use egui::{
 use crate::theme::{self, Icon};
 
 const MAX_TEXTURE_SIDE: u32 = 2048;
+static CLIPBOARD_IMAGE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn is_paste_modifier(modifiers: egui::Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        modifiers.mac_cmd && !modifiers.ctrl && !modifiers.alt
+    } else {
+        modifiers.ctrl && !modifiers.alt
+    }
+}
+
+fn is_paste_event(event: &egui::Event) -> bool {
+    matches!(
+        event,
+        egui::Event::Paste(_) | egui::Event::PasteImage(_)
+    )
+        || matches!(
+            event,
+            egui::Event::Key {
+                key: Key::V,
+                pressed: true,
+                modifiers,
+                ..
+            } if is_paste_modifier(*modifiers)
+        )
+}
+
+pub(crate) fn consume_paste_events(ctx: &egui::Context) {
+    ctx.input_mut(|i| i.events.retain(|event| !is_paste_event(event)));
+}
+
+pub(crate) fn next_clipboard_image_temp_path() -> PathBuf {
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    let sequence = CLIPBOARD_IMAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("copilot-paste-{timestamp}-{sequence}.png"))
+}
+
+pub(crate) fn save_egui_image_to_temp_png(
+    image: &egui::ColorImage,
+) -> Result<PathBuf, String> {
+    let [width, height] = image.size;
+    let width = u32::try_from(width).map_err(|error| format!("图片宽度超出范围：{error}"))?;
+    let height = u32::try_from(height).map_err(|error| format!("图片高度超出范围：{error}"))?;
+    if width == 0 || height == 0 {
+        return Err("剪贴板图片尺寸为空".to_string());
+    }
+
+    let rgba = image
+        .pixels
+        .iter()
+        .flat_map(egui::Color32::to_srgba_unmultiplied)
+        .collect();
+    let buffer = image::RgbaImage::from_raw(width, height, rgba)
+        .ok_or_else(|| "剪贴板图片像素数据不完整".to_string())?;
+    let path = next_clipboard_image_temp_path();
+    buffer
+        .save_with_format(&path, image::ImageFormat::Png)
+        .map_err(|error| format!("保存剪贴板图片失败：{error}"))?;
+    Ok(path)
+}
 
 pub struct SlashCommand {
     pub command: String,
@@ -427,18 +490,35 @@ pub fn render_composer(
                     trigger_submit = true;
                 }
             }
-            let paste_pressed = if cfg!(target_os = "macos") {
-                i.modifiers.mac_cmd && !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(Key::V)
-            } else {
-                i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(Key::V)
-            };
-            if paste_pressed {
-                let has_text = read_clipboard_text().is_some_and(|t| !t.is_empty());
-                if !has_text {
-                    trigger_paste_image = true;
-                }
-            }
         });
+    }
+
+    let paste_image = (!modal_open)
+        .then(|| {
+            ui.ctx().input(|i| {
+                i.events.iter().find_map(|event| match event {
+                    egui::Event::PasteImage(image) => Some(image.clone()),
+                    _ => None,
+                })
+            })
+        })
+        .flatten();
+    let paste_shortcut_pressed = !modal_open
+        && ui
+            .ctx()
+            .input(|i| {
+                (i.key_pressed(Key::V) && is_paste_modifier(i.modifiers))
+                    || i.events.iter().any(is_paste_event)
+            });
+    if let Some(image) = paste_image {
+        match save_egui_image_to_temp_png(&image) {
+            Ok(img_path) => state.add_path(ui.ctx(), img_path, true),
+            Err(error) => eprintln!("{error}"),
+        }
+        consume_paste_events(ui.ctx());
+    } else if paste_shortcut_pressed && let Some(img_path) = save_clipboard_image() {
+        state.add_path(ui.ctx(), img_path, true);
+        consume_paste_events(ui.ctx());
     }
 
     if let Some(chosen) = apply_slash_completion {
@@ -1076,6 +1156,114 @@ fn render_lightbox_modal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognizes_platform_paste_modifier() {
+        let paste_modifiers = if cfg!(target_os = "macos") {
+            egui::Modifiers {
+                mac_cmd: true,
+                ..Default::default()
+            }
+        } else {
+            egui::Modifiers {
+                ctrl: true,
+                ..Default::default()
+            }
+        };
+        assert!(is_paste_modifier(paste_modifiers));
+        assert!(!is_paste_modifier(egui::Modifiers::NONE));
+        assert!(is_paste_event(&egui::Event::Paste(String::new())));
+    }
+
+    #[test]
+    fn command_v_routes_image_clipboard_to_composer_without_text_edit_focus() {
+        use std::cell::Cell;
+
+        let ctx = egui::Context::default();
+        let mut state = ComposerState::default();
+        let paste_modifiers = if cfg!(target_os = "macos") {
+            egui::Modifiers {
+                mac_cmd: true,
+                ..Default::default()
+            }
+        } else {
+            egui::Modifiers {
+                ctrl: true,
+                ..Default::default()
+            }
+        };
+        let mut raw_input = egui::RawInput::default();
+        raw_input.events.push(egui::Event::Key {
+            key: Key::V,
+            physical_key: Some(Key::V),
+            pressed: true,
+            repeat: false,
+            modifiers: paste_modifiers,
+        });
+        let save_calls = Cell::new(0);
+
+        let mut output = ctx.run_ui(raw_input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let input_id = ui.next_auto_id();
+                render_composer(
+                    ui,
+                    &mut state,
+                    (0, 0),
+                    input_id,
+                    false,
+                    |path| path.display().to_string(),
+                    || None,
+                    || {
+                        save_calls.set(save_calls.get() + 1);
+                        Some(PathBuf::from("/tmp/composer-command-v-test.png"))
+                    },
+                );
+            });
+        });
+        output.textures_delta.clear();
+
+        assert_eq!(save_calls.get(), 1);
+        assert_eq!(state.attachments.len(), 1);
+        assert_eq!(
+            state.attachments[0].path,
+            PathBuf::from("/tmp/composer-command-v-test.png")
+        );
+        assert!(state.text.is_empty());
+    }
+
+    #[test]
+    fn paste_image_event_is_saved_and_added_as_composer_attachment() {
+        let ctx = egui::Context::default();
+        let mut state = ComposerState::default();
+        let image = egui::ColorImage::filled([2, 2], egui::Color32::from_rgb(10, 20, 30));
+        let mut raw_input = egui::RawInput::default();
+        raw_input
+            .events
+            .push(egui::Event::PasteImage(std::sync::Arc::new(image)));
+
+        let mut output = ctx.run_ui(raw_input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let input_id = ui.next_auto_id();
+                render_composer(
+                    ui,
+                    &mut state,
+                    (0, 0),
+                    input_id,
+                    false,
+                    |path| path.display().to_string(),
+                    || None,
+                    || None,
+                );
+            });
+        });
+        output.textures_delta.clear();
+
+        assert_eq!(state.attachments.len(), 1);
+        let path = &state.attachments[0].path;
+        let decoded = image::open(path).expect("pasted image should be written as PNG");
+        assert_eq!((decoded.width(), decoded.height()), (2, 2));
+        std::fs::remove_file(path).expect("remove temporary pasted test image");
+    }
 
     #[test]
     fn detects_previewable_image_extensions() {

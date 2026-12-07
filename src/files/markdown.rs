@@ -6,8 +6,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use egui::{
-    ColorImage, CornerRadius, FontId, Frame, Margin, Pos2, Rect, RichText, Stroke, TextureHandle,
-    TextureOptions, Ui,
+    ColorImage, CornerRadius, FontId, Frame, Margin, Pos2, Rect, RichText, Stroke, TextFormat,
+    TextureHandle, TextureOptions, Ui, text::LayoutJob,
 };
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
@@ -17,11 +17,102 @@ use super::diagram::{is_mermaid_block, rasterize_svg_str, render_mermaid_block};
 use super::highlight;
 use super::{MAX_PREVIEW_BYTES, OpenDocument, hash_str};
 
+fn md_canvas() -> egui::Color32 {
+    theme::bg_elevated()
+}
+
+fn md_text() -> egui::Color32 {
+    theme::text_primary()
+}
+
+fn md_muted() -> egui::Color32 {
+    theme::text_secondary()
+}
+
+fn md_link() -> egui::Color32 {
+    theme::blue()
+}
+
+fn md_border() -> egui::Color32 {
+    theme::border()
+}
+
+fn md_border_strong() -> egui::Color32 {
+    theme::border_strong()
+}
+
+fn md_code_bg() -> egui::Color32 {
+    theme::bg_code_block()
+}
+
+fn md_alt_bg() -> egui::Color32 {
+    theme::bg_inset()
+}
+
+fn md_orange() -> egui::Color32 {
+    theme::orange()
+}
+
+fn md_green() -> egui::Color32 {
+    theme::green()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct MarkdownTable {
     pub(super) alignments: Vec<Alignment>,
     pub(super) headers: Vec<String>,
     pub(super) rows: Vec<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct MarkdownInlineStyle {
+    strong: bool,
+    emphasis: bool,
+    code: bool,
+    strikethrough: bool,
+    link: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct MarkdownSpan {
+    text: String,
+    style: MarkdownInlineStyle,
+}
+
+#[derive(Clone, Debug)]
+struct MarkdownListState {
+    ordered: bool,
+    next_number: u64,
+}
+
+#[derive(Clone, Debug)]
+struct MarkdownListItemState {
+    depth: usize,
+    marker: String,
+}
+
+fn append_markdown_span(
+    spans: &mut Vec<MarkdownSpan>,
+    text: &str,
+    style: &MarkdownInlineStyle,
+) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = spans.last_mut()
+        && last.style == *style
+    {
+        last.text.push_str(text);
+    } else {
+        spans.push(MarkdownSpan {
+            text: text.to_string(),
+            style: style.clone(),
+        });
+    }
+}
+
+fn markdown_spans_text(spans: &[MarkdownSpan]) -> String {
+    spans.iter().map(|span| span.text.as_str()).collect()
 }
 
 fn display_width_units(text: &str) -> usize {
@@ -98,9 +189,9 @@ fn render_markdown_table(ui: &mut Ui, table: &MarkdownTable) {
 
     let render_inner = |ui: &mut Ui| {
         Frame::new()
-            .fill(theme::bg_elevated())
+            .fill(md_canvas())
             .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-            .stroke(Stroke::new(1.0, theme::border()))
+            .stroke(Stroke::new(1.0, md_border()))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
 
@@ -116,11 +207,7 @@ fn render_markdown_table(ui: &mut Ui, table: &MarkdownTable) {
                         let text = cells.get(col_idx).map(|s| s.trim()).unwrap_or("");
                         cell_texts.push(text);
                         let wrap_w = (col_w - cell_pad_x * 2.0).max(24.0);
-                        let color = if is_header {
-                            theme::text_primary()
-                        } else {
-                            theme::text_secondary()
-                        };
+                        let color = md_text();
                         let font = if is_header {
                             header_font.clone()
                         } else {
@@ -134,12 +221,10 @@ fn render_markdown_table(ui: &mut Ui, table: &MarkdownTable) {
                         egui::vec2(total_width, row_height),
                         egui::Sense::hover(),
                     );
-                    let row_bg = if is_header {
-                        theme::bg_inset()
-                    } else if row_index % 2 == 1 {
-                        theme::bg_terminal()
+                    let row_bg = if is_header || row_index % 2 == 1 {
+                        md_alt_bg()
                     } else {
-                        theme::bg_elevated()
+                        md_canvas()
                     };
                     ui.painter().rect_filled(row_rect, 0, row_bg);
 
@@ -167,11 +252,7 @@ fn render_markdown_table(ui: &mut Ui, table: &MarkdownTable) {
                                 (row_rect.bottom() - cell_pad_y).max(row_rect.top() + cell_pad_y + 1.0),
                             ),
                         );
-                        let color = if is_header {
-                            theme::text_primary()
-                        } else {
-                            theme::text_secondary()
-                        };
+                        let color = md_text();
                         let font = if is_header {
                             header_font.clone()
                         } else {
@@ -196,16 +277,16 @@ fn render_markdown_table(ui: &mut Ui, table: &MarkdownTable) {
                             ui.painter().vline(
                                 x,
                                 row_rect.y_range(),
-                                Stroke::new(1.0, theme::border()),
+                                Stroke::new(1.0, md_border()),
                             );
                         }
                     }
 
                     if has_bottom_border {
                         let stroke_color = if is_header {
-                            theme::border_strong()
+                            md_border_strong()
                         } else {
-                            theme::border()
+                            md_border()
                         };
                         ui.painter().hline(
                             row_rect.x_range(),
@@ -507,10 +588,10 @@ fn render_markdown_image(ui: &mut Ui, src: &str, alt: &str, title: &str, base_di
     match state_snapshot {
         Ok(Some((tex_id, [logical_w, logical_h]))) => {
             Frame::new()
-                .fill(theme::bg_elevated())
+                .fill(md_canvas())
                 .corner_radius(CornerRadius::same(theme::RADIUS_MD))
                 .inner_margin(Margin::same(10))
-                .stroke(Stroke::new(1.0, theme::border()))
+                .stroke(Stroke::new(1.0, md_border()))
                 .show(ui, |ui| {
                     let max_w = (ui.available_width() - 4.0).max(200.0);
                     let display_size = if logical_w > max_w {
@@ -529,7 +610,7 @@ fn render_markdown_image(ui: &mut Ui, src: &str, alt: &str, title: &str, base_di
                             ui.label(
                                 RichText::new(alt.trim())
                                     .size(11.5)
-                                    .color(theme::text_muted()),
+                                    .color(md_muted()),
                             );
                         }
                     });
@@ -539,10 +620,10 @@ fn render_markdown_image(ui: &mut Ui, src: &str, alt: &str, title: &str, base_di
         Ok(None) => {
             ui.ctx().request_repaint_after(Duration::from_millis(120));
             Frame::new()
-                .fill(theme::bg_inset())
+                .fill(md_alt_bg())
                 .corner_radius(CornerRadius::same(theme::RADIUS_SM))
                 .inner_margin(Margin::symmetric(12, 8))
-                .stroke(Stroke::new(1.0, theme::border()))
+                .stroke(Stroke::new(1.0, md_border()))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spinner();
@@ -550,7 +631,7 @@ fn render_markdown_image(ui: &mut Ui, src: &str, alt: &str, title: &str, base_di
                         ui.label(
                             RichText::new(format!("正在加载图片：{trimmed}"))
                                 .size(12.0)
-                                .color(theme::text_secondary()),
+                                .color(md_muted()),
                         );
                     });
                 });
@@ -558,17 +639,17 @@ fn render_markdown_image(ui: &mut Ui, src: &str, alt: &str, title: &str, base_di
         }
         Err(err) => {
             Frame::new()
-                .fill(theme::bg_inset())
+                .fill(md_alt_bg())
                 .corner_radius(CornerRadius::same(theme::RADIUS_SM))
                 .inner_margin(Margin::symmetric(12, 8))
-                .stroke(Stroke::new(1.0, theme::border()))
+                .stroke(Stroke::new(1.0, md_border()))
                 .show(ui, |ui| {
                     let label = if alt.trim().is_empty() {
                         format!("图片加载失败（{err}）")
                     } else {
                         format!("图片 [{}] 加载失败（{err}）", alt.trim())
                     };
-                    ui.label(RichText::new(label).size(12.0).color(theme::orange()));
+                    ui.label(RichText::new(label).size(12.0).color(md_orange()));
                 });
             ui.add_space(8.0);
         }
@@ -579,11 +660,15 @@ fn render_markdown_image(ui: &mut Ui, src: &str, alt: &str, title: &str, base_di
 enum MarkdownBlock {
     Heading {
         level: HeadingLevel,
-        text: String,
+        text: Vec<MarkdownSpan>,
     },
-    Paragraph(String),
-    BlockQuote(String),
-    ListItem(String),
+    Paragraph(Vec<MarkdownSpan>),
+    BlockQuote(Vec<MarkdownSpan>),
+    ListItem {
+        text: Vec<MarkdownSpan>,
+        depth: usize,
+        marker: String,
+    },
     CodeBlock {
         lang: String,
         code: String,
@@ -629,25 +714,28 @@ fn parse_markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
     let mut in_code_block = false;
     let mut code_block_lang = String::new();
     let mut in_blockquote = false;
-    let mut in_list_item = false;
     let mut in_image = false;
     let mut image_url = String::new();
     let mut image_title = String::new();
     let mut image_alt = String::new();
-    let mut current_text = String::new();
+    let mut current_text = Vec::new();
     let mut code_buffer = String::new();
     let mut active_table: Option<MarkdownTable> = None;
     let mut in_table_head = false;
     let mut current_row: Vec<String> = Vec::new();
     let mut in_table_cell = false;
     let mut current_cell = String::new();
+    let mut inline_style = MarkdownInlineStyle::default();
+    let mut inline_style_stack = Vec::new();
+    let mut list_stack: Vec<MarkdownListState> = Vec::new();
+    let mut list_items: Vec<MarkdownListItemState> = Vec::new();
 
     let flush_text = |blocks: &mut Vec<MarkdownBlock>,
-                      text: &mut String,
+                      text: &mut Vec<MarkdownSpan>,
                       heading: Option<HeadingLevel>,
                       blockquote: bool,
-                      list_item: bool| {
-        if text.trim().is_empty() {
+                      list_item: Option<&MarkdownListItemState>| {
+        if markdown_spans_text(text).trim().is_empty() {
             text.clear();
             return;
         }
@@ -659,8 +747,12 @@ fn parse_markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
             });
         } else if blockquote {
             blocks.push(MarkdownBlock::BlockQuote(content));
-        } else if list_item {
-            blocks.push(MarkdownBlock::ListItem(content));
+        } else if let Some(item) = list_item {
+            blocks.push(MarkdownBlock::ListItem {
+                text: content,
+                depth: item.depth,
+                marker: item.marker.clone(),
+            });
         } else {
             blocks.push(MarkdownBlock::Paragraph(content));
         }
@@ -676,7 +768,7 @@ fn parse_markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
                     &mut current_text,
                     heading_level,
                     in_blockquote,
-                    in_list_item,
+                    list_items.last(),
                 );
                 in_image = true;
                 image_url = dest_url.to_string();
@@ -699,7 +791,7 @@ fn parse_markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
                         &mut current_text,
                         heading_level,
                         in_blockquote,
-                        in_list_item,
+                        list_items.last(),
                     );
                     for (src, alt) in imgs {
                         blocks.push(MarkdownBlock::Image {
@@ -716,7 +808,7 @@ fn parse_markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
                     &mut current_text,
                     heading_level,
                     in_blockquote,
-                    in_list_item,
+                    list_items.last(),
                 );
                 active_table = Some(MarkdownTable {
                     alignments,
@@ -764,13 +856,29 @@ fn parse_markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
                 in_table_cell = false;
                 current_row.push(std::mem::take(&mut current_cell));
             }
+            Event::Start(Tag::List(start)) => {
+                flush_text(
+                    &mut blocks,
+                    &mut current_text,
+                    heading_level,
+                    in_blockquote,
+                    list_items.last(),
+                );
+                list_stack.push(MarkdownListState {
+                    ordered: start.is_some(),
+                    next_number: start.unwrap_or(1),
+                });
+            }
+            Event::End(TagEnd::List(_)) => {
+                list_stack.pop();
+            }
             Event::Start(Tag::Heading { level, .. }) => {
                 flush_text(
                     &mut blocks,
                     &mut current_text,
                     heading_level,
                     in_blockquote,
-                    in_list_item,
+                    list_items.last(),
                 );
                 heading_level = Some(level);
             }
@@ -780,7 +888,7 @@ fn parse_markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
                     &mut current_text,
                     heading_level,
                     in_blockquote,
-                    in_list_item,
+                    list_items.last(),
                 );
                 heading_level = None;
             }
@@ -791,7 +899,7 @@ fn parse_markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
                     &mut current_text,
                     heading_level,
                     in_blockquote,
-                    in_list_item,
+                    list_items.last(),
                 );
             }
             Event::Start(Tag::BlockQuote(_)) => {
@@ -800,7 +908,7 @@ fn parse_markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
                     &mut current_text,
                     heading_level,
                     in_blockquote,
-                    in_list_item,
+                    list_items.last(),
                 );
                 in_blockquote = true;
             }
@@ -810,7 +918,7 @@ fn parse_markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
                     &mut current_text,
                     heading_level,
                     in_blockquote,
-                    in_list_item,
+                    list_items.last(),
                 );
                 in_blockquote = false;
             }
@@ -820,9 +928,25 @@ fn parse_markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
                     &mut current_text,
                     heading_level,
                     in_blockquote,
-                    in_list_item,
+                    list_items.last(),
                 );
-                in_list_item = true;
+                let depth = list_items.len();
+                let marker = if let Some(list) = list_stack.last_mut() {
+                    if list.ordered {
+                        let marker = format!("{}.", list.next_number);
+                        list.next_number += 1;
+                        marker
+                    } else {
+                        match depth % 3 {
+                            0 => "•".to_string(),
+                            1 => "◦".to_string(),
+                            _ => "▪".to_string(),
+                        }
+                    }
+                } else {
+                    "•".to_string()
+                };
+                list_items.push(MarkdownListItemState { depth, marker });
             }
             Event::End(TagEnd::Item) => {
                 flush_text(
@@ -830,17 +954,41 @@ fn parse_markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
                     &mut current_text,
                     heading_level,
                     in_blockquote,
-                    in_list_item,
+                    list_items.last(),
                 );
-                in_list_item = false;
+                list_items.pop();
             }
             Event::TaskListMarker(checked) => {
                 let marker = if checked { "☑ " } else { "☐ " };
                 if in_table_cell {
                     current_cell.push_str(marker);
                 } else {
-                    current_text.push_str(marker);
+                    append_markdown_span(&mut current_text, marker, &inline_style);
                 }
+            }
+            Event::Start(Tag::Strong) => {
+                inline_style_stack.push(inline_style.clone());
+                inline_style.strong = true;
+            }
+            Event::Start(Tag::Emphasis) => {
+                inline_style_stack.push(inline_style.clone());
+                inline_style.emphasis = true;
+            }
+            Event::Start(Tag::Strikethrough) => {
+                inline_style_stack.push(inline_style.clone());
+                inline_style.strikethrough = true;
+            }
+            Event::Start(Tag::Link { .. }) => {
+                inline_style_stack.push(inline_style.clone());
+                inline_style.link = true;
+            }
+            Event::End(
+                TagEnd::Strong
+                | TagEnd::Emphasis
+                | TagEnd::Strikethrough
+                | TagEnd::Link,
+            ) => {
+                inline_style = inline_style_stack.pop().unwrap_or_default();
             }
             Event::Start(Tag::CodeBlock(kind)) => {
                 flush_text(
@@ -848,7 +996,7 @@ fn parse_markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
                     &mut current_text,
                     heading_level,
                     in_blockquote,
-                    in_list_item,
+                    list_items.last(),
                 );
                 in_code_block = true;
                 code_block_lang = match kind {
@@ -875,7 +1023,7 @@ fn parse_markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
                 } else if in_table_cell {
                     current_cell.push_str(&text);
                 } else {
-                    current_text.push_str(&text);
+                    append_markdown_span(&mut current_text, &text, &inline_style);
                 }
             }
             Event::Code(code) => {
@@ -886,7 +1034,9 @@ fn parse_markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
                 } else if in_table_cell {
                     current_cell.push_str(&code);
                 } else {
-                    current_text.push_str(&code);
+                    let mut style = inline_style.clone();
+                    style.code = true;
+                    append_markdown_span(&mut current_text, &code, &style);
                 }
             }
             Event::SoftBreak | Event::HardBreak => {
@@ -895,7 +1045,7 @@ fn parse_markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
                 } else if in_table_cell {
                     current_cell.push('\n');
                 } else {
-                    current_text.push('\n');
+                    append_markdown_span(&mut current_text, "\n", &inline_style);
                 }
             }
             Event::Rule => {
@@ -904,7 +1054,7 @@ fn parse_markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
                     &mut current_text,
                     heading_level,
                     in_blockquote,
-                    in_list_item,
+                    list_items.last(),
                 );
                 blocks.push(MarkdownBlock::Rule);
             }
@@ -916,9 +1066,65 @@ fn parse_markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
         &mut current_text,
         heading_level,
         in_blockquote,
-        in_list_item,
+        list_items.last(),
     );
     blocks
+}
+
+fn markdown_layout_job(
+    spans: &[MarkdownSpan],
+    font_size: f32,
+    color: egui::Color32,
+    force_strong: bool,
+) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    for span in spans {
+        let is_code = span.style.code;
+        let is_strong = force_strong || span.style.strong;
+        let mut format = TextFormat::simple(
+            if is_code {
+                FontId::monospace((font_size - 1.0).max(10.0))
+            } else if is_strong {
+                theme::markdown_strong_font(font_size)
+            } else {
+                FontId::proportional(font_size)
+            },
+            if is_strong {
+                md_text()
+            } else if span.style.link {
+                md_link()
+            } else {
+                color
+            },
+        );
+        format.background = if is_code {
+            md_code_bg()
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        format.expand_bg = if is_code { 1.5 } else { 0.0 };
+        format.italics = span.style.emphasis;
+        format.underline = if span.style.link {
+            Stroke::new(1.0, md_link())
+        } else {
+            Stroke::NONE
+        };
+        format.strikethrough = if span.style.strikethrough {
+            Stroke::new(1.0, color)
+        } else {
+            Stroke::NONE
+        };
+        job.append(&span.text, 0.0, format);
+    }
+    job
+}
+
+fn render_markdown_text(ui: &mut Ui, spans: &[MarkdownSpan], font_size: f32, color: egui::Color32) {
+    ui.add(
+        egui::Label::new(markdown_layout_job(spans, font_size, color, false))
+            .wrap()
+            .selectable(true),
+    );
 }
 
 fn render_single_markdown_block(
@@ -931,29 +1137,37 @@ fn render_single_markdown_block(
         MarkdownBlock::Heading { level, text } => {
             let (size, top_space) = match level {
                 HeadingLevel::H1 => (24.0, 4.0),
-                HeadingLevel::H2 => (18.0, 16.0),
-                HeadingLevel::H3 => (15.5, 12.0),
-                _ => (14.0, 8.0),
+                HeadingLevel::H2 => (20.0, 16.0),
+                HeadingLevel::H3 => (17.0, 12.0),
+                _ => (15.0, 8.0),
             };
             ui.add_space(top_space);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(text)
-                        .size(size)
-                        .strong()
-                        .color(theme::text_primary()),
-                )
+            let heading = ui.add(
+                egui::Label::new(markdown_layout_job(
+                    text,
+                    size,
+                    md_text(),
+                    true,
+                ))
                 .wrap(),
             );
+            if matches!(level, HeadingLevel::H1 | HeadingLevel::H2) {
+                let line_rect = ui.available_rect_before_wrap();
+                ui.painter().hline(
+                    line_rect.x_range(),
+                    heading.rect.bottom() + 4.0,
+                    Stroke::new(1.0, md_border()),
+                );
+            }
             ui.add_space(6.0);
         }
         MarkdownBlock::BlockQuote(content) => {
             let quote_w = ui.available_width().max(160.0);
             Frame::new()
-                .fill(theme::bg_inset())
+                .fill(md_canvas())
                 .corner_radius(CornerRadius::same(theme::RADIUS_SM))
                 .inner_margin(Margin::symmetric(14, 10))
-                .stroke(Stroke::new(1.0, theme::border()))
+                .stroke(Stroke::new(1.0, md_border()))
                 .show(ui, |ui| {
                     ui.set_max_width((quote_w - 28.0).max(120.0));
                     ui.horizontal_top(|ui| {
@@ -961,49 +1175,42 @@ fn render_single_markdown_block(
                             egui::vec2(3.0, 18.0),
                             egui::Sense::hover(),
                         );
-                        ui.painter().rect_filled(bar, 2, theme::accent());
+                        ui.painter().rect_filled(bar, 2, md_border_strong());
                         ui.add_space(6.0);
                         ui.vertical(|ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(content)
-                                        .size(13.5)
-                                        .color(theme::text_secondary()),
-                                )
-                                .wrap(),
+                            render_markdown_text(
+                                ui,
+                                content,
+                                13.5,
+                                md_muted(),
                             );
                         });
                     });
                 });
             ui.add_space(8.0);
         }
-        MarkdownBlock::ListItem(content) => {
+        MarkdownBlock::ListItem {
+            text,
+            depth,
+            marker,
+        } => {
             ui.horizontal_top(|ui| {
-                ui.add_space(12.0);
-                ui.label(RichText::new("•").size(13.5).color(theme::accent()));
-                ui.add_space(4.0);
+                ui.add_space(12.0 + *depth as f32 * 18.0);
+                let marker_color = if *depth == 0 {
+                    md_text()
+                } else {
+                    md_muted()
+                };
+                ui.label(RichText::new(marker).size(13.5).color(marker_color));
+                ui.add_space(6.0);
                 ui.vertical(|ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(content)
-                                .size(13.5)
-                                .color(theme::text_secondary()),
-                        )
-                        .wrap(),
-                    );
+                    render_markdown_text(ui, text, 13.5, md_text());
                 });
             });
-            ui.add_space(3.0);
+            ui.add_space(4.0);
         }
         MarkdownBlock::Paragraph(content) => {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(content)
-                        .size(13.5)
-                        .color(theme::text_secondary()),
-                )
-                .wrap(),
-            );
+            render_markdown_text(ui, content, 13.5, md_text());
             ui.add_space(8.0);
         }
         MarkdownBlock::CodeBlock { lang, code } => {
@@ -1017,10 +1224,10 @@ fn render_single_markdown_block(
             let is_copied = now < copied_until;
 
             Frame::new()
-                .fill(theme::bg_code_block())
+                .fill(md_alt_bg())
                 .corner_radius(CornerRadius::same(theme::RADIUS_MD))
                 .inner_margin(Margin::symmetric(12, 8))
-                .stroke(Stroke::new(1.0, theme::border()))
+                .stroke(Stroke::new(1.0, md_border()))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
@@ -1030,24 +1237,24 @@ fn render_single_markdown_block(
                                 RichText::new(lang_label)
                                     .monospace()
                                     .size(11.0)
-                                    .color(theme::text_muted()),
+                                    .color(md_muted()),
                             );
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let btn_text = if is_copied {
                                 RichText::new("✓ 已复制")
                                     .size(11.0)
-                                    .color(theme::green())
+                                    .color(md_green())
                             } else {
                                 RichText::new("复制")
                                     .size(11.0)
-                                    .color(theme::text_secondary())
+                                    .color(md_muted())
                             };
                             if ui
                                 .add(
                                     egui::Button::new(btn_text)
-                                        .fill(theme::bg_inset())
-                                        .stroke(Stroke::new(1.0, theme::border()))
+                                        .fill(md_canvas())
+                                        .stroke(Stroke::new(1.0, md_border()))
                                         .corner_radius(CornerRadius::same(4)),
                                 )
                                 .clicked()
@@ -1088,7 +1295,7 @@ fn render_single_markdown_block(
             ui.painter().hline(
                 ui.available_rect_before_wrap().x_range(),
                 ui.cursor().top(),
-                Stroke::new(1.0, theme::border()),
+                Stroke::new(1.0, md_border()),
             );
             ui.add_space(10.0);
         }
@@ -1096,9 +1303,6 @@ fn render_single_markdown_block(
 }
 
 pub fn render_markdown_doc(ui: &mut Ui, doc: &mut OpenDocument) {
-    let content_max_w = ui.available_width().max(180.0);
-    ui.set_max_width(content_max_w);
-
     let needs_parse = doc
         .markdown_cache
         .as_ref()
@@ -1112,28 +1316,42 @@ pub fn render_markdown_doc(ui: &mut Ui, doc: &mut OpenDocument) {
         return;
     };
 
-    if (content_max_w - cache.last_width).abs() > 4.0 {
-        cache.last_width = content_max_w;
-        cache.block_heights.fill(None);
-    }
+    let page_width = ui.available_width().max(200.0);
+    Frame::new()
+        .fill(md_canvas())
+        .stroke(Stroke::new(1.0, md_border()))
+        .inner_margin(Margin::symmetric(24, 20))
+        .show(ui, |ui| {
+            let content_max_w = (page_width - 50.0).max(180.0);
+            ui.set_min_width(content_max_w);
+            ui.set_max_width(content_max_w);
 
-    let clip_rect = ui.clip_rect().expand(180.0);
-    for (idx, block) in cache.blocks.iter().enumerate() {
-        let start_y = ui.cursor().top();
-        if let Some(known_h) = cache.block_heights[idx] {
-            let est_rect = Rect::from_min_size(
-                Pos2::new(ui.cursor().left(), start_y),
-                egui::vec2(content_max_w, known_h),
-            );
-            if !clip_rect.intersects(est_rect) {
-                ui.allocate_exact_size(egui::vec2(content_max_w, known_h), egui::Sense::hover());
-                continue;
+            if (content_max_w - cache.last_width).abs() > 4.0 {
+                cache.last_width = content_max_w;
+                cache.block_heights.fill(None);
             }
-        }
-        render_single_markdown_block(ui, block, idx, base_dir.as_deref());
-        let measured_h = (ui.cursor().top() - start_y).max(1.0);
-        cache.block_heights[idx] = Some(measured_h);
-    }
+
+            let clip_rect = ui.clip_rect().expand(180.0);
+            for (idx, block) in cache.blocks.iter().enumerate() {
+                let start_y = ui.cursor().top();
+                if let Some(known_h) = cache.block_heights[idx] {
+                    let est_rect = Rect::from_min_size(
+                        Pos2::new(ui.cursor().left(), start_y),
+                        egui::vec2(content_max_w, known_h),
+                    );
+                    if !clip_rect.intersects(est_rect) {
+                        ui.allocate_exact_size(
+                            egui::vec2(content_max_w, known_h),
+                            egui::Sense::hover(),
+                        );
+                        continue;
+                    }
+                }
+                render_single_markdown_block(ui, block, idx, base_dir.as_deref());
+                let measured_h = (ui.cursor().top() - start_y).max(1.0);
+                cache.block_heights[idx] = Some(measured_h);
+            }
+        });
 }
 
 #[allow(dead_code)]
@@ -1161,5 +1379,35 @@ pub fn markdown_text(source: &str) -> String {
         }
     }
     output.trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MarkdownBlock, parse_markdown_blocks};
+
+    #[test]
+    fn preview_preserves_inline_styles_and_nested_list_depth() {
+        let blocks = parse_markdown_blocks(
+            "- **Git:** body with `code` and [a link](https://example.com)\n  - nested item",
+        );
+        let items: Vec<_> = blocks
+            .iter()
+            .filter_map(|block| match block {
+                MarkdownBlock::ListItem {
+                    text,
+                    depth,
+                    marker,
+                } => Some((text, depth, marker)),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(items.len(), 2);
+        assert_eq!((*items[0].1, items[0].2.as_str()), (0, "•"));
+        assert_eq!((*items[1].1, items[1].2.as_str()), (1, "◦"));
+        assert!(items[0].0.iter().any(|span| span.style.strong));
+        assert!(items[0].0.iter().any(|span| span.style.code));
+        assert!(items[0].0.iter().any(|span| span.style.link));
+    }
 }
 
