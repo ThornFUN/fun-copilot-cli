@@ -2297,14 +2297,14 @@ mod tests {
     #[test]
     fn detects_urls_and_local_file_paths_in_terminal_lines() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let url_line = "Visit https://github.com/sunmi/app?q=1. for details";
+        let url_line = "Visit https://github.com/example/app?q=1. for details";
         let link = detect_link_at_col(url_line, 12, dir).expect("should detect URL");
         assert_eq!(
             link,
             TerminalLink::Url {
-                url: "https://github.com/sunmi/app?q=1".to_string(),
+                url: "https://github.com/example/app?q=1".to_string(),
                 start_col: 6,
-                end_col: 38,
+                end_col: 40,
             }
         );
 
@@ -2376,7 +2376,7 @@ mod tests {
         // Modern Copilot CLI shaded left-bar input box (hides ONLY the ┃ box, keeping status/model footer)
         let shaded_bar: Vec<String> = [
             " ! Failed to load 1 skill. Run /skills for more details.",
-            " ~/AndroidProjects/OsAgent [⎇ feature/ui-dev%]   Run on: This computer ctrl+e change environment · YOLO",
+            " ~/projects/demo-app [⎇ feature/ui-dev%]   Run on: This computer ctrl+e change environment · YOLO",
             "┃ ",
             " Autopilot · Allow All · ◉ Working · 1.6 KiB ctrl+c interrupt   Gemini 4 Neon · Medium · (58%)",
         ]
@@ -2409,7 +2409,7 @@ mod tests {
 
         let shell_tail: Vec<String> = [
             "total 16",
-            "sm4884@MacBook wave-native % ",
+            "user@MacBook demo-app % ",
         ]
         .into_iter()
         .map(String::from)
