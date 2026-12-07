@@ -9,7 +9,6 @@ use egui::{
     TextureHandle, TextureId, Ui, Vec2, ViewportId, epaint, pos2, vec2,
 };
 
-use crate::hook_bridge::{HookApprovalSnapshot, PermissionDecision};
 use crate::model::{ActiveView, Project, SessionStatus, ThemeMode, WorkspaceState};
 use crate::terminal::TerminalSession;
 use crate::theme;
@@ -126,10 +125,6 @@ pub enum MobileAction {
     LaunchCopilot,
     SendTerminalBytes(&'static [u8]),
     SendDynamicTerminalBytes(Vec<u8>),
-    ResolveHookApproval {
-        id: u64,
-        decision: PermissionDecision,
-    },
     SubmitTerminalPayload(String),
 }
 
@@ -338,7 +333,7 @@ pub fn render_mobile_more_menu(
     let menu_pos = pos2(screen.right() - menu_w - 16.0, screen.top() + top_pad + 50.0);
 
     Area::new(base_id.with("mobile_more_popover"))
-        .order(Order::Foreground)
+        .order(Order::Tooltip)
         .fixed_pos(menu_pos)
         .show(ctx, |ui| {
             Frame::new()
@@ -730,7 +725,11 @@ pub fn render_mobile_input_sheet(
     } else {
         34.0
     };
-    let keyboard_h = 228.0;
+    let keyboard_h = if mobile_ui.ime.layout == mobile_ime::ImeLayout::Chinese9 {
+        244.0
+    } else {
+        228.0
+    };
     let composer_h = 116.0 + slash_list_h + attach_h;
     let total_dock_h = (composer_h + keyboard_h).min(screen.height() - MOBILE_HEADER_HEIGHT);
     let dock_top = (screen.bottom() - total_dock_h).max(MOBILE_HEADER_HEIGHT);
@@ -805,7 +804,7 @@ pub fn render_mobile_input_sheet(
 
                                 let has_text = !mobile_ui.composer.text.is_empty()
                                     || !mobile_ui.composer.attachments.is_empty()
-                                    || !mobile_ui.ime.pinyin.is_empty();
+                                    || mobile_ui.ime.is_composing();
                                 if ui
                                     .add_enabled(
                                         has_text,
@@ -830,7 +829,7 @@ pub fn render_mobile_input_sheet(
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     let can_send = !mobile_ui.composer.text.trim().is_empty()
                                         || !mobile_ui.composer.attachments.is_empty()
-                                        || !mobile_ui.ime.pinyin.is_empty();
+                                        || mobile_ui.ime.is_composing();
                                     let send_fill = if can_send {
                                         theme::accent()
                                     } else {
@@ -1811,197 +1810,6 @@ fn extract_menu_title(cleaned: &[String], first_option_row: usize) -> String {
     }
 }
 
-/// Renders a native, 100% structured tool-permission approval modal driven directly by
-/// Copilot CLI's `permissionRequest` hook (zero screen-scraping).
-pub fn render_mobile_hook_approval_dialog(
-    ctx: &Context,
-    base_id: Id,
-    req: &HookApprovalSnapshot,
-    pending_count: usize,
-    actions: &mut Vec<MobileAction>,
-) {
-    let screen = ctx.content_rect();
-
-    // Scrim backdrop
-    Area::new(base_id.with("mobile_hook_scrim"))
-        .order(Order::Foreground)
-        .fixed_pos(screen.min)
-        .show(ctx, |ui| {
-            let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter()
-                .rect_filled(rect, 0.0, Color32::from_black_alpha(145));
-        });
-
-    let dialog_width = (screen.width() - 28.0).clamp(260.0, 410.0);
-    let max_dialog_height = (screen.height() - 110.0).max(260.0);
-
-    Area::new(base_id.with("mobile_hook_dialog"))
-        .order(Order::Foreground)
-        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, -10.0))
-        .show(ctx, |ui| {
-            Frame::new()
-                .fill(theme::bg_surface())
-                .corner_radius(CornerRadius::same(18))
-                .stroke(Stroke::new(1.2, theme::accent()))
-                .shadow(egui::Shadow {
-                    offset: [0, 8],
-                    blur: 24,
-                    spread: 0,
-                    color: Color32::from_black_alpha(80),
-                })
-                .inner_margin(Margin::symmetric(16, 16))
-                .show(ui, |ui| {
-                    ui.set_width(dialog_width);
-                    ui.set_max_height(max_dialog_height);
-
-                    // Header row: Hook badge + tool pill + queue counter
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("✦ 工具权限审批")
-                                .size(16.0)
-                                .strong()
-                                .color(theme::accent()),
-                        );
-                        Frame::new()
-                            .fill(theme::accent_bg())
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(8, 2))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(&req.tool_name)
-                                        .size(12.0)
-                                        .strong()
-                                        .color(theme::accent()),
-                                );
-                            });
-                        if pending_count > 1 {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(format!("待处理 {pending_count}"))
-                                        .size(11.5)
-                                        .color(theme::text_muted()),
-                                );
-                            });
-                        }
-                    });
-
-                    ui.add_space(8.0);
-
-                    // Headline + optional cwd
-                    Frame::new()
-                        .fill(theme::bg_inset())
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(12, 9))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(
-                                RichText::new(&req.headline)
-                                    .size(14.5)
-                                    .strong()
-                                    .color(theme::text_primary()),
-                            );
-                            if !req.cwd.is_empty() {
-                                ui.add_space(3.0);
-                                let short_cwd = std::path::Path::new(&req.cwd)
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or(&req.cwd);
-                                ui.label(
-                                    RichText::new(format!("目录: {short_cwd}"))
-                                        .size(11.5)
-                                        .color(theme::text_muted()),
-                                );
-                            }
-                        });
-
-                    if !req.details.is_empty() {
-                        ui.add_space(10.0);
-                        Frame::new()
-                            .fill(theme::bg_inset())
-                            .corner_radius(CornerRadius::same(10))
-                            .stroke(Stroke::new(1.0, theme::border()))
-                            .inner_margin(Margin::symmetric(10, 8))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ScrollArea::vertical()
-                                    .id_salt(base_id.with("mobile_hook_details_scroll"))
-                                    .max_height((max_dialog_height - 230.0).clamp(80.0, 220.0))
-                                    .show(ui, |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&req.details)
-                                                    .size(12.5)
-                                                    .monospace()
-                                                    .color(theme::text_secondary()),
-                                            )
-                                            .wrap(),
-                                        );
-                                    });
-                            });
-                    }
-
-                    ui.add_space(14.0);
-
-                    // Primary Allow button (full width, large thumb target)
-                    let allow_btn = egui::Button::new(
-                        RichText::new("✓ 允许执行")
-                            .size(15.5)
-                            .strong()
-                            .color(Color32::WHITE),
-                    )
-                    .fill(theme::accent())
-                    .corner_radius(CornerRadius::same(12))
-                    .min_size(vec2(ui.available_width(), 48.0));
-                    if ui.add(allow_btn).clicked() {
-                        actions.push(MobileAction::ResolveHookApproval {
-                            id: req.id,
-                            decision: PermissionDecision::Allow,
-                        });
-                    }
-
-                    ui.add_space(8.0);
-
-                    // Secondary row: Deny + Passthrough to terminal
-                    ui.columns(2, |cols| {
-                        let deny_btn = egui::Button::new(
-                            RichText::new("✕ 拒绝")
-                                .size(14.0)
-                                .strong()
-                                .color(theme::red()),
-                        )
-                        .fill(theme::bg_inset())
-                        .stroke(Stroke::new(1.0, theme::border()))
-                        .corner_radius(CornerRadius::same(11))
-                        .min_size(vec2(cols[0].available_width(), 44.0));
-                        if cols[0].add(deny_btn).clicked() {
-                            actions.push(MobileAction::ResolveHookApproval {
-                                id: req.id,
-                                decision: PermissionDecision::Deny(
-                                    "用户在手机端拒绝了该工具调用".to_string(),
-                                ),
-                            });
-                        }
-
-                        let pass_btn = egui::Button::new(
-                            RichText::new("交回终端")
-                                .size(13.5)
-                                .color(theme::text_secondary()),
-                        )
-                        .fill(theme::bg_inset())
-                        .stroke(Stroke::new(1.0, theme::border()))
-                        .corner_radius(CornerRadius::same(11))
-                        .min_size(vec2(cols[1].available_width(), 44.0));
-                        if cols[1].add(pass_btn).clicked() {
-                            actions.push(MobileAction::ResolveHookApproval {
-                                id: req.id,
-                                decision: PermissionDecision::Passthrough,
-                            });
-                        }
-                    });
-                });
-        });
-}
-
 /// Renders a thumb-friendly mobile choice dialog whenever Copilot CLI shows an
 /// interactive option menu in the terminal.
 pub fn render_mobile_choice_dialog(
@@ -2430,6 +2238,101 @@ mod tests {
         .map(String::from)
         .collect();
         assert!(detect_prompt_menu_from_lines(&normal_prompt).is_none());
+    }
+
+    #[test]
+    fn more_menu_buttons_remain_clickable_above_scrim() {
+        let ctx = Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(390.0, 844.0));
+        let base_id = Id::unique("test_more_menu");
+        let mut mobile_ui = MobileUiState {
+            more_menu_open: true,
+            ..Default::default()
+        };
+
+        let run_frame = |ctx: &Context,
+                         mobile_ui: &mut MobileUiState,
+                         events: Vec<egui::Event>|
+         -> Vec<MobileAction> {
+            let mut actions = Vec::new();
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                render_mobile_more_menu(
+                    ui.ctx(),
+                    base_id,
+                    0.0,
+                    0,
+                    15.0,
+                    mobile_ui,
+                    &mut actions,
+                );
+            });
+            out.textures_delta.clear();
+            actions
+        };
+
+        let click_at = |ctx: &Context, mobile_ui: &mut MobileUiState, pos: Pos2| -> Vec<MobileAction> {
+            let _ = run_frame(ctx, mobile_ui, vec![egui::Event::PointerMoved(pos)]);
+            let _ = run_frame(
+                ctx,
+                mobile_ui,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            run_frame(
+                ctx,
+                mobile_ui,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            )
+        };
+
+        // 1. Initial frame renders scrim + popover
+        let _ = run_frame(&ctx, &mut mobile_ui, Vec::new());
+        assert!(mobile_ui.more_menu_open);
+
+        // 2. Click outside on scrim to close it (previously raised scrim above popover!)
+        let _ = click_at(&ctx, &mut mobile_ui, pos2(24.0, 400.0));
+        assert!(!mobile_ui.more_menu_open, "clicking scrim should close menu");
+
+        // 3. Reopen popover and click the bottom "退出手机模式（桌面）" button
+        mobile_ui.more_menu_open = true;
+        let _ = run_frame(&ctx, &mut mobile_ui, Vec::new());
+
+        // Inspect actual popover rect from egui's memory so click targets the bottom button precisely
+        let popover_id = base_id.with("mobile_more_popover");
+        let popover_rect = ctx
+            .memory(|m| m.area_rect(popover_id))
+            .expect("mobile_more_popover should have a recorded rect");
+        let exit_btn_pos = pos2(popover_rect.center().x, popover_rect.bottom() - 24.0);
+        let actions = click_at(&ctx, &mut mobile_ui, exit_btn_pos);
+
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, MobileAction::ExitMobileMode)),
+            "clicking 退出手机模式（桌面） after scrim click must emit ExitMobileMode (got {} actions)",
+            actions.len()
+        );
+        assert!(!mobile_ui.more_menu_open);
     }
 }
 

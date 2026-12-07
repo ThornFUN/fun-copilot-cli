@@ -28,7 +28,7 @@ pub struct TerminalSession {
 }
 
 impl TerminalSession {
-    pub fn spawn(directory: &Path, hook_addr: Option<&str>) -> Result<Self, String> {
+    pub fn spawn(directory: &Path) -> Result<Self, String> {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
         let size = PtySize {
             rows: 30,
@@ -47,9 +47,6 @@ impl TerminalSession {
         }
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
-        if let Some(addr) = hook_addr {
-            command.env("FUN_COPILOT_HOOK_ADDR", addr);
-        }
         let colorfgbg = match effective_terminal_theme() {
             crate::model::ThemeMode::Dark => "15;0",
             crate::model::ThemeMode::Light => "0;15",
@@ -1245,7 +1242,7 @@ mod tests {
     fn interactive_shell_accepts_commands() {
         let directory = std::env::current_dir().expect("working directory should exist");
         let mut terminal =
-            TerminalSession::spawn(Path::new(&directory), None).expect("interactive shell should start");
+            TerminalSession::spawn(Path::new(&directory)).expect("interactive shell should start");
         terminal
             .send(b"printf 'WAVE_NATIVE_PTY_OK\\n'\r")
             .expect("shell should accept input");

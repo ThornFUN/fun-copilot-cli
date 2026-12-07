@@ -9,7 +9,6 @@ use egui::{
 
 use crate::files::ProjectFilesCache;
 use crate::git::ProjectGitCache;
-use crate::hook_bridge::{self, HookBridge};
 use crate::model::{
     ActiveView, PanelLayout, Project, Session, SessionMode, WorkspaceState, WorkspaceStore,
 };
@@ -32,7 +31,6 @@ pub struct AgentConsoleApp {
     layout_dirty: bool,
     mobile_ui: MobileUiState,
     mobile_host: Option<RotatedMobileHost>,
-    hook_bridge: Option<HookBridge>,
     git_caches: HashMap<PathBuf, ProjectGitCache>,
     files_caches: HashMap<PathBuf, ProjectFilesCache>,
 }
@@ -54,9 +52,6 @@ impl AgentConsoleApp {
         theme::set_mobile_mode(state.mobile_mode);
         cc.egui_ctx.set_zoom_factor(1.0);
 
-        let _ = hook_bridge::ensure_copilot_hook_installed();
-        let hook_bridge = HookBridge::start(Some(cc.egui_ctx.clone()), state.mobile_mode);
-
         let mut app = Self {
             store,
             state,
@@ -67,7 +62,6 @@ impl AgentConsoleApp {
             layout_dirty: false,
             mobile_ui: MobileUiState::default(),
             mobile_host: None,
-            hook_bridge,
             git_caches: HashMap::new(),
             files_caches: HashMap::new(),
         };
@@ -143,8 +137,7 @@ impl AgentConsoleApp {
             return;
         }
 
-        let hook_addr = self.hook_bridge.as_ref().map(|b| b.addr().to_string());
-        match TerminalSession::spawn(&project_dir, hook_addr.as_deref()) {
+        match TerminalSession::spawn(&project_dir) {
             Ok(mut term) => {
                 if session.launch_copilot {
                     let _ = term.launch_copilot(session.mode, initial_prompt);
@@ -534,9 +527,6 @@ impl AgentConsoleApp {
         self.mobile_ui.close_overlays();
         self.files_caches.clear();
         theme::set_mobile_mode(self.state.mobile_mode);
-        if let Some(bridge) = self.hook_bridge.as_ref() {
-            bridge.set_mobile_mode(self.state.mobile_mode);
-        }
         ctx.set_zoom_factor(1.0);
         self.save_workspace();
     }
@@ -607,6 +597,7 @@ impl AgentConsoleApp {
                     self.save_workspace();
                 }
                 MobileAction::LaunchCopilot => {
+                    self.state.active_view = ActiveView::Terminal;
                     let active_sess_idx = self
                         .state
                         .projects
@@ -643,11 +634,6 @@ impl AgentConsoleApp {
                         term.reset_scrollback();
                         let _ = term.send(&bytes);
                         self.terminal_focused = true;
-                    }
-                }
-                MobileAction::ResolveHookApproval { id, decision } => {
-                    if let Some(bridge) = self.hook_bridge.as_ref() {
-                        bridge.resolve(id, decision);
                     }
                 }
                 MobileAction::SubmitTerminalPayload(payload) => {
@@ -1133,39 +1119,24 @@ impl AgentConsoleApp {
             &mut mobile_actions,
         );
 
-        let pending_hook_approval = self
-            .hook_bridge
-            .as_ref()
-            .and_then(HookBridge::front_snapshot);
-
-        if let Some((snapshot, pending_count)) = pending_hook_approval.as_ref() {
-            mobile_ui::render_mobile_hook_approval_dialog(
-                &ctx,
-                base_id,
-                snapshot,
-                *pending_count,
-                &mut mobile_actions,
-            );
+        let detected_choice = if self.state.active_view == ActiveView::Terminal {
+            self.state
+                .projects
+                .get(self.state.active_project)
+                .and_then(|p| p.active_session())
+                .and_then(|s| s.terminal.as_ref())
+                .and_then(mobile_ui::detect_terminal_prompt_menu)
         } else {
-            let detected_choice = if self.state.active_view == ActiveView::Terminal {
-                self.state
-                    .projects
-                    .get(self.state.active_project)
-                    .and_then(|p| p.active_session())
-                    .and_then(|s| s.terminal.as_ref())
-                    .and_then(mobile_ui::detect_terminal_prompt_menu)
-            } else {
-                None
-            };
+            None
+        };
 
-            mobile_ui::render_mobile_choice_dialog(
-                &ctx,
-                base_id,
-                detected_choice.as_ref(),
-                &mut self.mobile_ui,
-                &mut mobile_actions,
-            );
-        }
+        mobile_ui::render_mobile_choice_dialog(
+            &ctx,
+            base_id,
+            detected_choice.as_ref(),
+            &mut self.mobile_ui,
+            &mut mobile_actions,
+        );
 
         mobile_ui::render_mobile_drawer(
             &ctx,
@@ -1400,6 +1371,11 @@ impl eframe::App for AgentConsoleApp {
             if self.state.theme != prev_theme {
                 theme::apply_theme(&ctx, self.state.theme);
                 host.apply_theme(self.state.theme);
+                ctx.request_repaint();
+            }
+            if !self.state.mobile_mode {
+                ctx.set_zoom_factor(1.0);
+                ctx.request_repaint();
             }
             self.mobile_host = Some(host);
             return;

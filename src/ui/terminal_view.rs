@@ -136,10 +136,26 @@ fn same_glyph_style(a: terminal::TerminalCellStyle, b: terminal::TerminalCellSty
     a.foreground == b.foreground && a.bold == b.bold && a.dim == b.dim && a.italic == b.italic
 }
 
+/// Line-height multiplier applied in mobile portrait mode so more conversation lines fit on screen.
+const MOBILE_LINE_HEIGHT_SCALE: f32 = 0.80;
+/// Minimum line-height ratio relative to font size so glyphs remain legible without colliding.
+const MOBILE_MIN_LINE_HEIGHT_RATIO: f32 = 1.12;
+
+fn compute_terminal_row_height(raw_row_height: f32, font_size: f32, mobile: bool) -> f32 {
+    if mobile {
+        (raw_row_height * MOBILE_LINE_HEIGHT_SCALE)
+            .max(font_size * MOBILE_MIN_LINE_HEIGHT_RATIO)
+            .max(10.0)
+    } else {
+        raw_row_height.max(10.0)
+    }
+}
+
 fn paint_terminal_run(
     ui: &mut Ui,
     painter: &egui::Painter,
     pos: egui::Pos2,
+    row_height: f32,
     text: &str,
     style: terminal::TerminalCellStyle,
     font: &FontId,
@@ -151,11 +167,16 @@ fn paint_terminal_run(
     job.wrap.max_width = f32::INFINITY;
     job.append(text, 0.0, terminal_glyph_format(style, font));
     let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let draw_pos = egui::pos2(pos.x, pos.y + (row_height - galley.size().y) * 0.5);
     if style.bold {
-        painter.galley(pos, galley.clone(), theme::text_primary());
-        painter.galley(egui::pos2(pos.x + 0.45, pos.y), galley, theme::text_primary());
+        painter.galley(draw_pos, galley.clone(), theme::text_primary());
+        painter.galley(
+            egui::pos2(draw_pos.x + 0.45, draw_pos.y),
+            galley,
+            theme::text_primary(),
+        );
     } else {
-        painter.galley(pos, galley, theme::text_primary());
+        painter.galley(draw_pos, galley, theme::text_primary());
     }
 }
 
@@ -331,6 +352,7 @@ fn paint_terminal_row(
                         ui,
                         &painter,
                         egui::pos2(origin.x + f32::from(start_col) * char_width, y),
+                        row_height,
                         trimmed,
                         style,
                         font,
@@ -426,7 +448,8 @@ fn paint_terminal_row(
             let slot_x = cell_rect.min.x;
             let slot_w = cell_rect.width();
             let draw_x = slot_x + ((slot_w - galley.size().x) * 0.5).max(0.0);
-            let draw_pos = egui::pos2(draw_x, y);
+            let draw_y = y + (row_height - galley.size().y) * 0.5;
+            let draw_pos = egui::pos2(draw_x, draw_y);
             if style.bold {
                 painter.galley(draw_pos, galley.clone(), theme::text_primary());
                 painter.galley(
@@ -557,17 +580,17 @@ pub fn render_terminal_view(
         let term_outer_h = (body_height - composer_h).max(100.0);
         let (_, default_bg) = terminal_default_colors();
         let (frame, inner_height) = if mobile_canvas_only {
-            let h = (term_outer_h - 12.0 - 28.0).max(80.0);
+            let h = (term_outer_h - 8.0 - 16.0).max(80.0);
             let f = Frame::new()
                 .fill(default_bg)
                 .corner_radius(CornerRadius::same(14))
                 .outer_margin(Margin {
-                    left: 16,
-                    right: 16,
+                    left: 14,
+                    right: 14,
                     top: 0,
-                    bottom: 12,
+                    bottom: 8,
                 })
-                .inner_margin(Margin::same(14));
+                .inner_margin(Margin::symmetric(12, 8));
             (f, h)
         } else {
             let h = (term_outer_h - 20.0).max(80.0);
@@ -607,7 +630,9 @@ pub fn render_terminal_view(
                 *font_size = clamped_size;
                 let font = FontId::monospace(clamped_size);
                 let char_width = ui.fonts_mut(|f| f.glyph_width(&font, 'M')).max(4.0);
-                let row_height = ui.fonts_mut(|f| f.row_height(&font)).max(10.0);
+                let raw_row_height = ui.fonts_mut(|f| f.row_height(&font));
+                let row_height =
+                    compute_terminal_row_height(raw_row_height, clamped_size, mobile_canvas_only);
 
                 let search_id = ui.scope_id().with(("terminal-search", session_salt));
                 let mut search_state = ui
@@ -2390,6 +2415,22 @@ mod tests {
         .map(String::from)
         .collect();
         assert_eq!(detect_tui_prompt_box(&shell_tail), None);
+    }
+
+    #[test]
+    fn mobile_mode_uses_compact_row_height_while_desktop_is_unchanged() {
+        let raw = 16.0;
+        let font_size = 11.0;
+        let desktop_h = compute_terminal_row_height(raw, font_size, false);
+        let mobile_h = compute_terminal_row_height(raw, font_size, true);
+        assert!((desktop_h - 16.0).abs() < 0.01);
+        assert!(mobile_h < desktop_h, "mobile row height should be tighter than desktop");
+        assert!(
+            mobile_h >= font_size * MOBILE_MIN_LINE_HEIGHT_RATIO - 0.01,
+            "mobile row height should keep a legible floor above font size"
+        );
+        // Tiny font size still respects minimum 10px floor
+        assert!((compute_terminal_row_height(10.5, 8.0, true) - 10.0).abs() < 0.01);
     }
 }
 

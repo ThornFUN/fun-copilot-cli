@@ -1,8 +1,11 @@
+use std::collections::HashMap;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Ui, vec2};
 
 use crate::theme;
+use crate::ui::macos_ime;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ImeLayout {
@@ -43,6 +46,14 @@ pub struct MobileImeState {
     pub t9_digits: String,
     pub t9_syllable_filter: Option<&'static str>,
     pub show_phrases: bool,
+    pub candidates_expanded: bool,
+    user_freq: HashMap<String, Vec<String>>,
+    cached_key: Option<(ImeLayout, String, Option<&'static str>)>,
+    cached_candidates: Vec<(String, usize)>,
+    cached_preview: String,
+    backspace_hold_since: Option<f64>,
+    backspace_last_repeat: Option<f64>,
+    backspace_pressed: bool,
 }
 
 impl Default for MobileImeState {
@@ -56,6 +67,14 @@ impl Default for MobileImeState {
             t9_digits: String::new(),
             t9_syllable_filter: None,
             show_phrases: false,
+            candidates_expanded: false,
+            user_freq: HashMap::new(),
+            cached_key: None,
+            cached_candidates: Vec::new(),
+            cached_preview: String::new(),
+            backspace_hold_since: None,
+            backspace_last_repeat: None,
+            backspace_pressed: false,
         }
     }
 }
@@ -65,6 +84,10 @@ impl MobileImeState {
         self.pinyin.clear();
         self.t9_digits.clear();
         self.t9_syllable_filter = None;
+        self.candidates_expanded = false;
+        self.cached_key = None;
+        self.cached_candidates.clear();
+        self.cached_preview.clear();
     }
 
     pub fn is_composing(&self) -> bool {
@@ -75,14 +98,100 @@ impl MobileImeState {
         }
     }
 
+    fn current_cache_key(&self) -> (ImeLayout, String, Option<&'static str>) {
+        let buf = match self.layout {
+            ImeLayout::Chinese9 => self.t9_digits.clone(),
+            ImeLayout::Chinese26 => self.pinyin.clone(),
+            _ => String::new(),
+        };
+        let filter = if self.layout == ImeLayout::Chinese9 {
+            self.t9_syllable_filter
+        } else {
+            None
+        };
+        (self.layout, buf, filter)
+    }
+
+    fn ensure_cache(&mut self) {
+        let key = self.current_cache_key();
+        if self.cached_key.as_ref() == Some(&key) {
+            return;
+        }
+        let (mut cands, preview_override) = match self.layout {
+            ImeLayout::Chinese9 => {
+                lookup_t9_candidates_with_preview(&self.t9_digits, self.t9_syllable_filter)
+            }
+            ImeLayout::Chinese26 => (lookup_pinyin_candidates(&self.pinyin), None),
+            _ => (Vec::new(), None),
+        };
+        self.apply_user_freq_boost(&key.1, &mut cands);
+        self.cached_preview = preview_override.unwrap_or_else(|| self.composing_preview());
+        self.cached_candidates = cands;
+        self.cached_key = Some(key);
+    }
+
+    fn apply_user_freq_boost(&self, raw_buf: &str, cands: &mut Vec<(String, usize)>) {
+        if raw_buf.is_empty() || cands.len() <= 1 {
+            return;
+        }
+        let norm_key = raw_buf.replace('\'', "").to_ascii_lowercase();
+        let Some(preferred) = self.user_freq.get(&norm_key) else {
+            return;
+        };
+        let mut insert_at = 0usize;
+        for word in preferred {
+            if let Some(pos) = cands.iter().position(|(w, _)| w == word) {
+                if pos > insert_at {
+                    let item = cands.remove(pos);
+                    cands.insert(insert_at, item);
+                }
+                insert_at += 1;
+            }
+        }
+    }
+
+    fn record_user_choice(&mut self, consumed_raw: &str, word: &str) {
+        let norm_key = consumed_raw.replace('\'', "").to_ascii_lowercase();
+        if norm_key.is_empty() || word.is_empty() {
+            return;
+        }
+        if self.user_freq.len() >= 256 && !self.user_freq.contains_key(&norm_key) {
+            // Keep memory bounded without complex LRU structures.
+            if let Some(first_key) = self.user_freq.keys().next().cloned() {
+                self.user_freq.remove(&first_key);
+            }
+        }
+        let entry = self.user_freq.entry(norm_key).or_default();
+        if let Some(pos) = entry.iter().position(|w| w == word) {
+            entry.remove(pos);
+        }
+        entry.insert(0, word.to_string());
+        if entry.len() > 8 {
+            entry.truncate(8);
+        }
+    }
+
+    pub fn candidates_cached(&mut self) -> &[(String, usize)] {
+        self.ensure_cache();
+        &self.cached_candidates
+    }
+
+    pub fn composing_preview_cached(&mut self) -> &str {
+        self.ensure_cache();
+        &self.cached_preview
+    }
+
     /// Commits any pending pinyin or top T9 candidate as text before switching mode/submitting.
     pub fn flush_raw_pinyin(&mut self) -> Option<String> {
+        self.candidates_expanded = false;
         if !self.pinyin.is_empty() {
+            self.cached_key = None;
             return Some(std::mem::take(&mut self.pinyin));
         }
         if !self.t9_digits.is_empty() {
-            let cands = self.candidates();
-            if let Some((word, _)) = cands.into_iter().next() {
+            let top = self.candidates_cached().first().map(|(w, _)| w.clone());
+            self.cached_key = None;
+            if let Some(word) = top {
                 self.t9_digits.clear();
                 self.t9_syllable_filter = None;
                 return Some(word);
@@ -90,17 +199,8 @@ impl MobileImeState {
             self.t9_syllable_filter = None;
             return Some(std::mem::take(&mut self.t9_digits).replace('\'', ""));
         }
+        self.cached_key = None;
         None
-    }
-
-    pub fn candidates(&self) -> Vec<(String, usize)> {
-        match self.layout {
-            ImeLayout::Chinese9 => {
-                lookup_t9_candidates(&self.t9_digits, self.t9_syllable_filter)
-            }
-            ImeLayout::Chinese26 => lookup_pinyin_candidates(&self.pinyin),
-            _ => Vec::new(),
-        }
     }
 
     /// Returns a human-readable segmented pinyin preview (e.g. `ni'zhi'dao` for `64944326`).
@@ -125,18 +225,29 @@ impl MobileImeState {
     }
 
     pub fn apply_candidate(&mut self, text: &str, consumed_len: usize) -> String {
-        match self.layout {
+        let consumed_raw = match self.layout {
             ImeLayout::Chinese9 => {
                 let rest_start = consumed_len.min(self.t9_digits.len());
-                self.t9_digits = self.t9_digits[rest_start..].to_string();
+                let taken = self.t9_digits[..rest_start].to_string();
+                self.t9_digits = self.t9_digits[rest_start..]
+                    .trim_start_matches('\'')
+                    .to_string();
                 self.t9_syllable_filter = None;
+                taken
             }
             ImeLayout::Chinese26 => {
                 let rest_start = consumed_len.min(self.pinyin.len());
-                self.pinyin = self.pinyin[rest_start..].to_string();
+                let taken = self.pinyin[..rest_start].to_string();
+                self.pinyin = self.pinyin[rest_start..]
+                    .trim_start_matches('\'')
+                    .to_string();
+                taken
             }
-            _ => {}
-        }
+            _ => String::new(),
+        };
+        self.record_user_choice(&consumed_raw, text);
+        self.candidates_expanded = false;
+        self.cached_key = None;
         text.to_string()
     }
 }
@@ -205,135 +316,139 @@ pub fn render_mobile_keyboard(
             ui.spacing_mut().item_spacing = vec2(key_gap, 5.0);
 
             // Top bar: Pinyin/T9 candidates (when composing) OR quick phrases / slash chips
+            if !ime.layout.is_chinese() || !ime.is_composing() {
+                ime.candidates_expanded = false;
+            }
             render_candidate_or_quick_bar(ui, ime, &mut events);
 
-            match ime.layout {
-                ImeLayout::Chinese9 => {
-                    render_chinese_t9_body(ui, ime, key_gap, &mut events);
-                }
-                ImeLayout::Chinese26 | ImeLayout::English => {
-                    let is_cn = ime.layout == ImeLayout::Chinese26;
-                    let upper = !is_cn && ime.shift != ShiftState::Off;
+            if ime.candidates_expanded && ime.layout.is_chinese() && ime.is_composing() {
+                let grid_h = if ime.layout == ImeLayout::Chinese9 {
+                    46.0 * 3.0 + key_gap * 2.0
+                } else {
+                    key_h * 3.0 + 5.0 * 2.0
+                };
+                render_expanded_candidates_panel(ui, ime, grid_h, &mut events);
+            } else {
+                match ime.layout {
+                    ImeLayout::Chinese9 => {
+                        render_chinese_t9_body(ui, ime, key_gap, &mut events);
+                    }
+                    ImeLayout::Chinese26 | ImeLayout::English => {
+                        let is_cn = ime.layout == ImeLayout::Chinese26;
+                        let upper = !is_cn && ime.shift != ShiftState::Off;
 
-                    // Row 1: q..p (10 keys)
-                    render_alpha_row(ui, ROW_QWERTY_1, upper, key_gap, key_h, |ch| {
-                        handle_alpha_key(ime, ch, &mut events);
-                    });
+                        // Row 1: q..p (10 keys)
+                        render_alpha_row(ui, ROW_QWERTY_1, upper, key_gap, key_h, |ch| {
+                            handle_alpha_key(ime, ch, &mut events);
+                        });
 
-                    // Row 2: a..l (9 keys, slightly inset)
-                    let row_w = ui.available_width();
-                    let inset = (row_w / 20.0).min(18.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(inset);
-                        ui.spacing_mut().item_spacing.x = key_gap;
-                        let inner_w = (row_w - inset * 2.0).max(120.0);
-                        let kw = ((inner_w - key_gap * 8.0) / 9.0).max(24.0);
-                        for &key in ROW_QWERTY_2 {
-                            let label = if upper {
-                                key.to_ascii_uppercase()
-                            } else {
-                                key.to_string()
-                            };
-                            if key_button(ui, &label, vec2(kw, key_h), KeyStyle::Letter).clicked() {
-                                handle_alpha_key(ime, key, &mut events);
-                            }
-                        }
-                    });
-
-                    // Row 3: Shift/分词 + z..m + Backspace
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = key_gap;
-                        let avail = ui.available_width();
-                        let side_w = (avail * 0.135).clamp(44.0, 58.0);
-                        let letters_w = (avail - side_w * 2.0 - key_gap * 8.0).max(140.0);
-                        let kw = (letters_w / 7.0).max(24.0);
-
-                        let shift_label = match (is_cn, ime.shift) {
-                            (true, _) => "分词",
-                            (false, ShiftState::Off) => "⇧",
-                            (false, ShiftState::Once) => "⬆",
-                            (false, ShiftState::Caps) => "⇪",
-                        };
-                        let shift_style = if !is_cn && ime.shift != ShiftState::Off {
-                            KeyStyle::Active
-                        } else {
-                            KeyStyle::Special
-                        };
-                        if key_button(ui, shift_label, vec2(side_w, key_h), shift_style).clicked() {
-                            if is_cn {
-                                if !ime.pinyin.is_empty() && !ime.pinyin.ends_with('\'') {
-                                    ime.pinyin.push('\'');
+                        // Row 2: a..l (9 keys, slightly inset)
+                        let row_w = ui.available_width();
+                        let inset = (row_w / 20.0).min(18.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(inset);
+                            ui.spacing_mut().item_spacing.x = key_gap;
+                            let inner_w = (row_w - inset * 2.0).max(120.0);
+                            let kw = ((inner_w - key_gap * 8.0) / 9.0).max(24.0);
+                            for &key in ROW_QWERTY_2 {
+                                let label = if upper {
+                                    key.to_ascii_uppercase()
+                                } else {
+                                    key.to_string()
+                                };
+                                if key_button(ui, &label, vec2(kw, key_h), KeyStyle::Letter).clicked() {
+                                    handle_alpha_key(ime, key, &mut events);
                                 }
+                            }
+                        });
+
+                        // Row 3: Shift/分词 + z..m + Backspace
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = key_gap;
+                            let avail = ui.available_width();
+                            let side_w = (avail * 0.135).clamp(44.0, 58.0);
+                            let letters_w = (avail - side_w * 2.0 - key_gap * 8.0).max(140.0);
+                            let kw = (letters_w / 7.0).max(24.0);
+
+                            let shift_label = match (is_cn, ime.shift) {
+                                (true, _) => "分词",
+                                (false, ShiftState::Off) => "⇧",
+                                (false, ShiftState::Once) => "⬆",
+                                (false, ShiftState::Caps) => "⇪",
+                            };
+                            let shift_style = if !is_cn && ime.shift != ShiftState::Off {
+                                KeyStyle::Active
                             } else {
-                                ime.shift = match ime.shift {
-                                    ShiftState::Off => ShiftState::Once,
-                                    ShiftState::Once => ShiftState::Caps,
-                                    ShiftState::Caps => ShiftState::Off,
+                                KeyStyle::Special
+                            };
+                            if key_button(ui, shift_label, vec2(side_w, key_h), shift_style).clicked() {
+                                if is_cn {
+                                    if !ime.pinyin.is_empty() && !ime.pinyin.ends_with('\'') {
+                                        ime.pinyin.push('\'');
+                                    }
+                                } else {
+                                    ime.shift = match ime.shift {
+                                        ShiftState::Off => ShiftState::Once,
+                                        ShiftState::Once => ShiftState::Caps,
+                                        ShiftState::Caps => ShiftState::Off,
+                                    };
+                                }
+                            }
+
+                            for &key in ROW_QWERTY_3 {
+                                let label = if upper {
+                                    key.to_ascii_uppercase()
+                                } else {
+                                    key.to_string()
+                                };
+                                if key_button(ui, &label, vec2(kw, key_h), KeyStyle::Letter).clicked() {
+                                    handle_alpha_key(ime, key, &mut events);
+                                }
+                            }
+
+                            handle_backspace_button(ui, vec2(side_w, key_h), ime, &mut events);
+                        });
+                    }
+                    ImeLayout::Numbers | ImeLayout::Symbols => {
+                        let is_num = ime.layout == ImeLayout::Numbers;
+                        let r1 = if is_num { ROW_NUM_1 } else { ROW_SYM_1 };
+                        let r2 = if is_num { ROW_NUM_2 } else { ROW_SYM_2 };
+                        let r3 = if is_num { ROW_NUM_3 } else { ROW_SYM_3 };
+
+                        render_alpha_row(ui, r1, false, key_gap, key_h, |ch| {
+                            events.push(ImeEvent::InsertText(ch.to_string()));
+                        });
+                        render_alpha_row(ui, r2, false, key_gap, key_h, |ch| {
+                            events.push(ImeEvent::InsertText(ch.to_string()));
+                        });
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = key_gap;
+                            let avail = ui.available_width();
+                            let side_w = (avail * 0.145).clamp(46.0, 62.0);
+                            let mid_w = (avail - side_w * 2.0 - key_gap * 8.0).max(140.0);
+                            let kw = (mid_w / 7.0).max(24.0);
+
+                            let toggle_label = if is_num { "#+=" } else { "123" };
+                            if key_button(ui, toggle_label, vec2(side_w, key_h), KeyStyle::Special)
+                                .clicked()
+                            {
+                                ime.layout = if is_num {
+                                    ImeLayout::Symbols
+                                } else {
+                                    ImeLayout::Numbers
                                 };
                             }
-                        }
 
-                        for &key in ROW_QWERTY_3 {
-                            let label = if upper {
-                                key.to_ascii_uppercase()
-                            } else {
-                                key.to_string()
-                            };
-                            if key_button(ui, &label, vec2(kw, key_h), KeyStyle::Letter).clicked() {
-                                handle_alpha_key(ime, key, &mut events);
+                            for &sym in r3 {
+                                if key_button(ui, sym, vec2(kw, key_h), KeyStyle::Letter).clicked() {
+                                    events.push(ImeEvent::InsertText(sym.to_string()));
+                                }
                             }
-                        }
 
-                        if key_button(ui, "⌫", vec2(side_w, key_h), KeyStyle::Special).clicked() {
-                            if !ime.pinyin.is_empty() {
-                                ime.pinyin.pop();
-                            } else {
-                                events.push(ImeEvent::Backspace);
-                            }
-                        }
-                    });
-                }
-                ImeLayout::Numbers | ImeLayout::Symbols => {
-                    let is_num = ime.layout == ImeLayout::Numbers;
-                    let r1 = if is_num { ROW_NUM_1 } else { ROW_SYM_1 };
-                    let r2 = if is_num { ROW_NUM_2 } else { ROW_SYM_2 };
-                    let r3 = if is_num { ROW_NUM_3 } else { ROW_SYM_3 };
-
-                    render_alpha_row(ui, r1, false, key_gap, key_h, |ch| {
-                        events.push(ImeEvent::InsertText(ch.to_string()));
-                    });
-                    render_alpha_row(ui, r2, false, key_gap, key_h, |ch| {
-                        events.push(ImeEvent::InsertText(ch.to_string()));
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = key_gap;
-                        let avail = ui.available_width();
-                        let side_w = (avail * 0.145).clamp(46.0, 62.0);
-                        let mid_w = (avail - side_w * 2.0 - key_gap * 8.0).max(140.0);
-                        let kw = (mid_w / 7.0).max(24.0);
-
-                        let toggle_label = if is_num { "#+=" } else { "123" };
-                        if key_button(ui, toggle_label, vec2(side_w, key_h), KeyStyle::Special)
-                            .clicked()
-                        {
-                            ime.layout = if is_num {
-                                ImeLayout::Symbols
-                            } else {
-                                ImeLayout::Numbers
-                            };
-                        }
-
-                        for &sym in r3 {
-                            if key_button(ui, sym, vec2(kw, key_h), KeyStyle::Letter).clicked() {
-                                events.push(ImeEvent::InsertText(sym.to_string()));
-                            }
-                        }
-
-                        if key_button(ui, "⌫", vec2(side_w, key_h), KeyStyle::Special).clicked() {
-                            events.push(ImeEvent::Backspace);
-                        }
-                    });
+                            handle_backspace_button(ui, vec2(side_w, key_h), ime, &mut events);
+                        });
+                    }
                 }
             }
 
@@ -430,8 +545,8 @@ pub fn render_mobile_keyboard(
                 };
                 if key_button(ui, space_label, vec2(space_w, key_h), KeyStyle::Letter).clicked() {
                     if is_cn && ime.is_composing() {
-                        let cands = ime.candidates();
-                        if let Some((word, consumed)) = cands.into_iter().next() {
+                        let first = ime.candidates_cached().first().cloned();
+                        if let Some((word, consumed)) = first {
                             let committed = ime.apply_candidate(&word, consumed);
                             events.push(ImeEvent::InsertText(committed));
                         } else if let Some(raw) = ime.flush_raw_pinyin() {
@@ -577,14 +692,7 @@ fn render_chinese_t9_body(
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
                 ui.spacing_mut().item_spacing.y = key_gap;
-                if key_button(ui, "⌫", vec2(right_w, cell_h), KeyStyle::Special).clicked() {
-                    if !ime.t9_digits.is_empty() {
-                        ime.t9_digits.pop();
-                        ime.t9_syllable_filter = None;
-                    } else {
-                        events.push(ImeEvent::Backspace);
-                    }
-                }
+                handle_backspace_button(ui, vec2(right_w, cell_h), ime, events);
 
                 let mid_label = if !ime.t9_digits.is_empty() {
                     "重输"
@@ -652,6 +760,16 @@ fn t9_key_button(ui: &mut Ui, letters: &str, digit: &str, size: egui::Vec2) -> e
     resp
 }
 
+fn format_compact_preview(preview_text: &str) -> String {
+    let chars: Vec<char> = preview_text.chars().collect();
+    if chars.len() > 14 {
+        let tail: String = chars[chars.len() - 12..].iter().collect();
+        format!("…{tail}")
+    } else {
+        preview_text.to_string()
+    }
+}
+
 fn render_candidate_or_quick_bar(
     ui: &mut Ui,
     ime: &mut MobileImeState,
@@ -665,26 +783,27 @@ fn render_candidate_or_quick_bar(
             ui.spacing_mut().item_spacing.x = 5.0;
 
             if ime.layout.is_chinese() && ime.is_composing() {
-                // Tappable composing preview pill (shows segmented pinyin like `ni'zhi'dao`)
-                let preview_text = ime.composing_preview();
+                // Tappable composing preview pill (compact so more candidates fit on 390pt screens)
+                let preview_text = ime.composing_preview_cached().to_string();
+                let preview_display = format_compact_preview(&preview_text);
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new(&preview_text)
-                                .size(13.0)
+                            RichText::new(&preview_display)
+                                .size(12.5)
                                 .strong()
                                 .color(theme::accent()),
                         )
                         .fill(theme::accent_bg())
                         .stroke(Stroke::new(1.0, theme::accent_border()))
                         .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-                        .min_size(vec2(38.0, 30.0)),
+                        .min_size(vec2(32.0, 30.0)),
                     )
                     .clicked()
                 {
                     if ime.layout == ImeLayout::Chinese26 {
                         let raw_text = ime.pinyin.replace('\'', "");
-                        ime.pinyin.clear();
+                        ime.clear_composing();
                         events.push(ImeEvent::InsertText(raw_text));
                     } else {
                         ime.t9_syllable_filter = None;
@@ -692,51 +811,103 @@ fn render_candidate_or_quick_bar(
                     return;
                 }
 
-                let cands = ime.candidates();
-                ScrollArea::horizontal()
-                    .id_salt("mobile-ime-candidates")
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            for (idx, (word, consumed)) in cands.into_iter().take(24).enumerate() {
-                                let is_first = idx == 0;
-                                let fill = if is_first {
+                let expand_w = 32.0;
+                let scroll_w = (ui.available_width() - expand_w - 6.0).max(80.0);
+                let cands: Vec<(String, usize)> = ime.candidates_cached().iter().take(28).cloned().collect();
+                let mut picked: Option<(String, usize)> = None;
+
+                ui.allocate_ui_with_layout(
+                    vec2(scroll_w, bar_h),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ScrollArea::horizontal()
+                            .id_salt("mobile-ime-candidates")
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                            )
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    for (idx, (word, consumed)) in cands.into_iter().enumerate() {
+                                        let is_first = idx == 0;
+                                        let fill = if is_first {
+                                            theme::accent()
+                                        } else {
+                                            theme::bg_surface()
+                                        };
+                                        let fg = if is_first {
+                                            Color32::WHITE
+                                        } else {
+                                            theme::text_primary()
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(&word).size(15.0).color(fg),
+                                                )
+                                                .fill(fill)
+                                                .stroke(Stroke::new(
+                                                    1.0,
+                                                    if is_first {
+                                                        theme::accent()
+                                                    } else {
+                                                        theme::border()
+                                                    },
+                                                ))
+                                                .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+                                                .min_size(vec2(34.0, 30.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            picked = Some((word, consumed));
+                                            break;
+                                        }
+                                    }
+                                });
+                            });
+                    },
+                );
+
+                if let Some((word, consumed)) = picked {
+                    let committed = ime.apply_candidate(&word, consumed);
+                    events.push(ImeEvent::InsertText(committed));
+                    return;
+                }
+
+                let expand_label = if ime.candidates_expanded { "∧" } else { "∨" };
+                let expand_fill = if ime.candidates_expanded {
+                    theme::accent_bg()
+                } else {
+                    theme::bg_surface()
+                };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(expand_label)
+                                .size(14.5)
+                                .strong()
+                                .color(if ime.candidates_expanded {
                                     theme::accent()
                                 } else {
-                                    theme::bg_surface()
-                                };
-                                let fg = if is_first {
-                                    Color32::WHITE
-                                } else {
-                                    theme::text_primary()
-                                };
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(&word).size(15.0).color(fg),
-                                        )
-                                        .fill(fill)
-                                        .stroke(Stroke::new(
-                                            1.0,
-                                            if is_first {
-                                                theme::accent()
-                                            } else {
-                                                theme::border()
-                                            },
-                                        ))
-                                        .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-                                        .min_size(vec2(34.0, 30.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    let committed = ime.apply_candidate(&word, consumed);
-                                    events.push(ImeEvent::InsertText(committed));
-                                    break;
-                                }
-                            }
-                        });
-                    });
+                                    theme::text_secondary()
+                                }),
+                        )
+                        .fill(expand_fill)
+                        .stroke(Stroke::new(
+                            1.0,
+                            if ime.candidates_expanded {
+                                theme::accent_border()
+                            } else {
+                                theme::border()
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+                        .min_size(vec2(expand_w, 30.0)),
+                    )
+                    .clicked()
+                {
+                    ime.candidates_expanded = !ime.candidates_expanded;
+                }
             } else {
                 // Quick bar: toggle phrases vs slash chips + hide keyboard button
                 let phrase_btn_fill = if ime.show_phrases {
@@ -826,6 +997,76 @@ fn render_candidate_or_quick_bar(
     );
 }
 
+/// Multi-row scrollable candidate grid rendered over the keypad body when expanded (`∨`).
+fn render_expanded_candidates_panel(
+    ui: &mut Ui,
+    ime: &mut MobileImeState,
+    panel_h: f32,
+    events: &mut Vec<ImeEvent>,
+) {
+    let cands: Vec<(String, usize)> = ime.candidates_cached().to_vec();
+    let mut picked: Option<(String, usize)> = None;
+
+    egui::Frame::NONE
+        .fill(theme::bg_surface())
+        .stroke(Stroke::new(1.0, theme::border()))
+        .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+        .inner_margin(Margin::symmetric(6, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.set_min_height(panel_h - 12.0);
+            ui.set_max_height(panel_h - 12.0);
+
+            ScrollArea::vertical()
+                .id_salt("mobile-ime-expanded-candidates")
+                .max_height(panel_h - 12.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                        for (idx, (word, consumed)) in cands.into_iter().enumerate() {
+                            let is_first = idx == 0;
+                            let fill = if is_first {
+                                theme::accent()
+                            } else {
+                                theme::bg_elevated()
+                            };
+                            let fg = if is_first {
+                                Color32::WHITE
+                            } else {
+                                theme::text_primary()
+                            };
+                            let stroke = if is_first {
+                                theme::accent()
+                            } else {
+                                theme::border()
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(&word).size(15.5).color(fg),
+                                    )
+                                    .fill(fill)
+                                    .stroke(Stroke::new(1.0, stroke))
+                                    .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+                                    .min_size(vec2(44.0, 34.0)),
+                                )
+                                .clicked()
+                            {
+                                picked = Some((word, consumed));
+                                break;
+                            }
+                        }
+                    });
+                });
+        });
+
+    if let Some((word, consumed)) = picked {
+        let committed = ime.apply_candidate(&word, consumed);
+        events.push(ImeEvent::InsertText(committed));
+    }
+}
+
 fn render_alpha_row(
     ui: &mut Ui,
     keys: &[&str],
@@ -874,6 +1115,85 @@ enum KeyStyle {
     Special,
     Active,
     Primary,
+}
+
+fn fire_single_backspace(ime: &mut MobileImeState, events: &mut Vec<ImeEvent>) {
+    match ime.layout {
+        ImeLayout::Chinese9 if !ime.t9_digits.is_empty() => {
+            ime.t9_digits.pop();
+            ime.t9_syllable_filter = None;
+            if ime.t9_digits.is_empty() {
+                ime.candidates_expanded = false;
+            }
+        }
+        ImeLayout::Chinese26 if !ime.pinyin.is_empty() => {
+            ime.pinyin.pop();
+            if ime.pinyin.is_empty() {
+                ime.candidates_expanded = false;
+            }
+        }
+        _ => {
+            events.push(ImeEvent::Backspace);
+        }
+    }
+}
+
+/// Renders the `⌫` delete key with iOS-style press-and-hold rapid repeat:
+/// - Immediate 1-char delete on press-down (no duplicate delete on release).
+/// - After 350ms hold, repeats every 60ms (~16 chars/s), accelerating to 32ms (~31 chars/s) after 1.4s.
+fn handle_backspace_button(
+    ui: &mut Ui,
+    size: egui::Vec2,
+    ime: &mut MobileImeState,
+    events: &mut Vec<ImeEvent>,
+) {
+    const INITIAL_HOLD_DELAY_SECS: f64 = 0.35;
+    const REPEAT_INTERVAL_SECS: f64 = 0.06;
+    const FAST_HOLD_THRESHOLD_SECS: f64 = 1.40;
+    const FAST_REPEAT_INTERVAL_SECS: f64 = 0.032;
+
+    let resp = key_button(ui, "⌫", size, KeyStyle::Special);
+    let now = ui.input(|i| i.time);
+
+    if resp.is_pointer_button_down_on() {
+        match ime.backspace_hold_since {
+            None => {
+                // First frame pressed: fire once immediately so tapping feels instant.
+                fire_single_backspace(ime, events);
+                ime.backspace_hold_since = Some(now);
+                ime.backspace_last_repeat = None;
+                ime.backspace_pressed = true;
+            }
+            Some(since) => {
+                let held = (now - since).max(0.0);
+                if held >= INITIAL_HOLD_DELAY_SECS {
+                    let interval = if held >= FAST_HOLD_THRESHOLD_SECS {
+                        FAST_REPEAT_INTERVAL_SECS
+                    } else {
+                        REPEAT_INTERVAL_SECS
+                    };
+                    let last = ime
+                        .backspace_last_repeat
+                        .unwrap_or(since + INITIAL_HOLD_DELAY_SECS - interval);
+                    if now - last >= interval {
+                        fire_single_backspace(ime, events);
+                        // Advance by exact interval to avoid frame-quantization slowdown.
+                        ime.backspace_last_repeat = Some((last + interval).max(now - interval));
+                    }
+                }
+            }
+        }
+        // Keep repainting smoothly while held even if the pointer does not move.
+        ui.ctx().request_repaint_after(Duration::from_millis(25));
+    } else {
+        // Fallback for non-pointer click activation (e.g. keyboard/accessibility).
+        if resp.clicked() && !ime.backspace_pressed {
+            fire_single_backspace(ime, events);
+        }
+        ime.backspace_hold_since = None;
+        ime.backspace_last_repeat = None;
+        ime.backspace_pressed = false;
+    }
 }
 
 fn key_button(ui: &mut Ui, label: &str, size: egui::Vec2, style: KeyStyle) -> egui::Response {
@@ -951,6 +1271,7 @@ fn ime_index() -> &'static ImeIndex {
             })
             .collect();
 
+        let use_macos_weights = macos_ime::is_available();
         let mut syllables: Vec<SyllableEntry> = PINYIN_SYLLABLES
             .iter()
             .map(|&(syl, chars)| {
@@ -959,12 +1280,19 @@ fn ime_index() -> &'static ImeIndex {
                     .next()
                     .map(|(i, c)| &chars[i..i + c.len_utf8()])
                     .unwrap_or("");
+                let freq_score = if use_macos_weights {
+                    macos_ime::syllable_top_weight(syl)
+                        .map(|w| ((13_000 - w).clamp(50, 7_000)) / 50)
+                        .unwrap_or_else(|| syllable_freq_score(syl))
+                } else {
+                    syllable_freq_score(syl)
+                };
                 SyllableEntry {
                     syl,
                     t9: pinyin_to_t9_digits(syl),
                     chars,
                     top_char,
-                    freq_score: syllable_freq_score(syl),
+                    freq_score,
                 }
             })
             .collect();
@@ -1173,11 +1501,150 @@ fn push_beam(bucket: &mut Vec<BeamHyp>, hyp: BeamHyp, limit: usize) {
     }
 }
 
-/// Formats a smart segmented pinyin preview for T9 digits (e.g. "64944326" -> "ni'zhidao").
+#[derive(Clone)]
+struct T9PinyinPath {
+    score: i32,
+    segs: Vec<&'static str>,
+}
+
+/// Decodes a normalized T9 digit string into Top-K valid Mandarin Pinyin syllable sequences
+/// (e.g. `64944326` -> `["ni'zhi'dao", "mi'zhi'dao", ...]`, `5426` -> `["jian", "jiao", "lian", ...]`)
+/// so they can be evaluated by the macOS native Mecabra engine.
+fn decode_t9_to_pinyin_paths(
+    clean: &str,
+    boundary_before: &[bool],
+    syllable_filter: Option<&str>,
+    max_paths: usize,
+) -> (usize, Vec<T9PinyinPath>) {
+    let n = clean.len();
+    if n == 0 || max_paths == 0 {
+        return (0, Vec::new());
+    }
+    let idx = ime_index();
+    let beam_k = max_paths.max(64);
+    let mut dp: Vec<Vec<T9PinyinPath>> = vec![Vec::new(); n + 1];
+    dp[0].push(T9PinyinPath {
+        score: 0,
+        segs: Vec::new(),
+    });
+
+    for i in 0..n {
+        if dp[i].is_empty() {
+            continue;
+        }
+        let parents = dp[i].clone();
+        let rest = &clean[i..];
+
+        for s in &idx.syllables {
+            if i == 0
+                && let Some(filter) = syllable_filter
+                && s.syl != filter
+            {
+                continue;
+            }
+            let len = s.t9.len();
+            if len == 0 || i + len > n || !rest.starts_with(&s.t9) {
+                continue;
+            }
+            if crosses_boundary(boundary_before, i, i + len) {
+                continue;
+            }
+            let bare_vowel_penalty = if len == 1 { 65 } else { 0 };
+            // Strongly favor fewer/longer syllables (`-95` per segment) and use calibrated
+            // syllable frequency (`freq_score / 4`, range ~1..35) to order equal-length paths.
+            let step_score = (len as i32) * 50 + (s.freq_score / 4) - 95 - bare_vowel_penalty;
+            for parent in &parents {
+                let mut segs = parent.segs.clone();
+                segs.push(s.syl);
+                // Small tie-breaking bonus when the trailing 2 syllables form a known phrase
+                // (e.g. `xiu` + `fu` = `xiufu` beats `xiu` + `du` = `xiudu`).
+                let phrase_bonus = if segs.len() >= 2 {
+                    let tail2 = format!("{}{}", segs[segs.len() - 2], s.syl);
+                    if idx.phrases.iter().any(|p| p.py == tail2) {
+                        25
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                let cand = T9PinyinPath {
+                    score: parent.score + step_score + phrase_bonus,
+                    segs,
+                };
+                let bucket = &mut dp[i + len];
+                if let Some(existing) = bucket.iter_mut().find(|p| p.segs == cand.segs) {
+                    if cand.score > existing.score {
+                        *existing = cand;
+                    }
+                } else {
+                    bucket.push(cand);
+                }
+                bucket.sort_by_key(|p| std::cmp::Reverse(p.score));
+                if bucket.len() > beam_k {
+                    bucket.truncate(beam_k);
+                }
+            }
+        }
+    }
+
+    for end in (1..=n).rev() {
+        if !dp[end].is_empty() {
+            let all_paths = std::mem::take(&mut dp[end]);
+            if all_paths.len() <= max_paths || max_paths <= 1 {
+                let mut paths = all_paths;
+                paths.truncate(max_paths);
+                return (end, paths);
+            }
+            // Diversify across syllable-length segmentation shapes (e.g. [3,2,3] vs [3,3,2]
+            // for `42674624`) so one high-fanout shape cannot crowd out real words in another shape.
+            let mut groups: Vec<(Vec<usize>, Vec<T9PinyinPath>)> = Vec::new();
+            for p in all_paths {
+                let shape: Vec<usize> = p.segs.iter().map(|s| s.len()).collect();
+                if let Some((_, bucket)) = groups.iter_mut().find(|(sh, _)| *sh == shape) {
+                    bucket.push(p);
+                } else {
+                    groups.push((shape, vec![p]));
+                }
+            }
+            let mut selected = Vec::with_capacity(max_paths);
+            let mut round = 0usize;
+            while selected.len() < max_paths {
+                let mut progressed = false;
+                for (_, bucket) in &groups {
+                    if let Some(p) = bucket.get(round) {
+                        selected.push(p.clone());
+                        progressed = true;
+                        if selected.len() >= max_paths {
+                            break;
+                        }
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+                round += 1;
+            }
+            return (end, selected);
+        }
+    }
+    (0, Vec::new())
+}
+
+/// Formats a smart segmented pinyin preview for T9 digits (e.g. "64944326" -> "ni'zhi'dao").
 pub fn format_t9_pinyin_preview(raw_digits: &str, syllable_filter: Option<&str>) -> Option<String> {
     let (clean, boundary_before, _) = extract_clean_and_boundaries(raw_digits, true);
     if clean.is_empty() {
         return None;
+    }
+    let (covered, paths) = decode_t9_to_pinyin_paths(&clean, &boundary_before, syllable_filter, 1);
+    if let Some(top) = paths.first() {
+        let mut preview = top.segs.join("'");
+        if covered < clean.len() {
+            preview.push('\'');
+            preview.push_str(&clean[covered..]);
+        }
+        return Some(preview);
     }
     let (covered, hyps) = compose_sentences(&clean, &boundary_before, true, syllable_filter);
     let top = hyps.first()?;
@@ -1251,16 +1718,25 @@ pub fn lookup_t9_prefix_syllables(raw_digits: &str) -> Vec<&'static str> {
     out
 }
 
-/// Looks up offline Chinese candidates from a T9 digit sequence (e.g. "64944326" -> "你知道"),
-/// supporting full continuous multi-word sentence typing (连打) + phrase + single-char fallback.
+/// Looks up Chinese candidates from a T9 digit sequence (e.g. "64944326" -> "你知道").
+/// Uses macOS native `libmecabra.dylib` when available (decoding T9 into top valid Pinyin paths),
+/// and falls back seamlessly to the offline engine on other platforms.
+#[cfg(test)]
 pub fn lookup_t9_candidates(
     raw_digits: &str,
     syllable_filter: Option<&str>,
 ) -> Vec<(String, usize)> {
+    lookup_t9_candidates_with_preview(raw_digits, syllable_filter).0
+}
+
+fn lookup_t9_candidates_with_preview(
+    raw_digits: &str,
+    syllable_filter: Option<&str>,
+) -> (Vec<(String, usize)>, Option<String>) {
     let (normalized, boundary_before, raw_end_after) =
         extract_clean_and_boundaries(raw_digits, true);
     if normalized.is_empty() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
 
     let raw_offset = |count: usize| -> usize {
@@ -1274,12 +1750,263 @@ pub fn lookup_t9_candidates(
         }
     };
 
+    if macos_ime::is_available() {
+        let (mac_cands, preview) = lookup_t9_candidates_macos(
+            &normalized,
+            &boundary_before,
+            syllable_filter,
+            &raw_offset,
+        );
+        if !mac_cands.is_empty() {
+            return (mac_cands, preview);
+        }
+    }
+
+    (
+        lookup_t9_candidates_offline(
+            &normalized,
+            &boundary_before,
+            syllable_filter,
+            &raw_offset,
+        ),
+        None,
+    )
+}
+
+fn lookup_t9_candidates_macos(
+    normalized: &str,
+    boundary_before: &[bool],
+    syllable_filter: Option<&str>,
+    raw_offset: &impl Fn(usize) -> usize,
+) -> (Vec<(String, usize)>, Option<String>) {
+    let max_paths = if syllable_filter.is_some() { 6 } else { 28 };
+    let (covered, paths) =
+        decode_t9_to_pinyin_paths(normalized, boundary_before, syllable_filter, max_paths);
+
+    let mut queries: Vec<(String, usize, usize)> = Vec::new();
+    let mut push_query = |q: String, digit_len: usize, seg_count: usize| {
+        if !q.is_empty() && !queries.iter().any(|(existing, _, _)| existing == &q) {
+            queries.push((q, digit_len, seg_count));
+        }
+    };
+
+    if covered == normalized.len() && !paths.is_empty() {
+        for p in &paths {
+            push_query(p.segs.join("'"), normalized.len(), p.segs.len());
+        }
+    } else if covered > 0 && !paths.is_empty() {
+        // User is mid-syllable at the tail (e.g. `6494` -> `ni` + partial `94`).
+        // Try completing the trailing digits with top prefix-matching syllables across top paths.
+        let tail = &normalized[covered..];
+        let idx = ime_index();
+        let tail_syls: Vec<&'static str> = idx
+            .syllables
+            .iter()
+            .filter(|s| s.t9.starts_with(tail))
+            .take(4)
+            .map(|s| s.syl)
+            .collect();
+        for best in paths.iter().take(3) {
+            for &ts in &tail_syls {
+                let mut segs = best.segs.clone();
+                segs.push(ts);
+                let sc = segs.len();
+                push_query(segs.join("'"), normalized.len(), sc);
+            }
+            push_query(best.segs.join("'"), covered, best.segs.len());
+        }
+    } else {
+        // Entire buffer is a prefix of syllables (e.g. `7` or `94` mid-key).
+        let idx = ime_index();
+        for s in idx
+            .syllables
+            .iter()
+            .filter(|s| {
+                if let Some(f) = syllable_filter
+                    && s.syl != f
+                {
+                    return false;
+                }
+                s.t9.starts_with(normalized)
+            })
+            .take(8)
+        {
+            push_query(s.syl.to_string(), normalized.len(), 1);
+        }
+    }
+
+    if queries.is_empty() {
+        return (Vec::new(), None);
+    }
+
+    struct ScoredCand {
+        surface: String,
+        analysis: String,
+        consumed: usize,
+        is_full: bool,
+        seg_count: usize,
+        word_count: usize,
+        weight: Option<i32>,
+        path_idx: usize,
+        rank_in_batch: usize,
+    }
+
+    let top_is_single_syl = queries.first().map(|(_, _, sc)| *sc == 1).unwrap_or(false);
+    let mut scored: Vec<ScoredCand> = Vec::with_capacity(128);
+
+    for (path_idx, (q, target_digits, seg_count)) in queries.iter().enumerate() {
+        let per_query = if queries.len() == 1 {
+            72
+        } else if path_idx < 3 {
+            32
+        } else if path_idx < 8 {
+            14
+        } else {
+            6
+        };
+        let Some(cands) = macos_ime::analyze_pinyin(q, per_query) else {
+            continue;
+        };
+        let q_alpha_len = q.chars().filter(|c| c.is_ascii_alphabetic()).count();
+        for (rank_in_batch, c) in cands.into_iter().enumerate() {
+            let anal_alpha = c
+                .analysis
+                .chars()
+                .filter(|ch| ch.is_ascii_alphabetic())
+                .count();
+            let is_full = anal_alpha == 0 || anal_alpha >= q_alpha_len;
+            let consumed_digits = if is_full {
+                *target_digits
+            } else {
+                anal_alpha.min(*target_digits)
+            };
+            let consumed = raw_offset(consumed_digits);
+            let analysis = if c.analysis.is_empty() {
+                q.clone()
+            } else {
+                c.analysis
+            };
+            scored.push(ScoredCand {
+                surface: c.surface,
+                analysis,
+                consumed,
+                is_full,
+                seg_count: *seg_count,
+                word_count: c.word_count,
+                weight: c.weight,
+                path_idx,
+                rank_in_batch,
+            });
+        }
+    }
+
+    // Rank globally using Apple Mecabra's real language-model weight and word count so
+    // high-frequency Chinese words (e.g. 如果 > 去过, 高频词 > 好频次, 时候 > 是够, 优化 > 又挂)
+    // always surface first even across colliding T9 pinyin paths.
+    let rank_key = |c: &ScoredCand| -> (u8, usize, i32, usize, usize, usize) {
+        if c.is_full {
+            if top_is_single_syl {
+                if c.seg_count == 1 {
+                    // Single-syllable match first (点/店/电, 你/米), ordered by Apple LM weight.
+                    (
+                        0,
+                        0,
+                        c.weight.unwrap_or(i32::MAX),
+                        c.path_idx,
+                        c.rank_in_batch,
+                        0,
+                    )
+                } else if c.word_count == 1 && c.weight.is_some() {
+                    (
+                        1,
+                        0,
+                        c.weight.unwrap_or(i32::MAX),
+                        c.path_idx,
+                        c.rank_in_batch,
+                        0,
+                    )
+                } else {
+                    (
+                        2,
+                        c.word_count,
+                        c.weight.unwrap_or(i32::MAX),
+                        c.path_idx,
+                        c.rank_in_batch,
+                        0,
+                    )
+                }
+            } else if c.word_count == 1 && c.weight.is_some() {
+                // Real single lexicon word covering the full T9 buffer: pure Apple LM weight wins!
+                (
+                    0,
+                    0,
+                    c.weight.unwrap_or(i32::MAX),
+                    c.path_idx,
+                    c.rank_in_batch,
+                    0,
+                )
+            } else {
+                // Stitched multi-word phrase covering full buffer: fewer words first (e.g. 你好修复 wc=2 > 你好修读 wc=3).
+                (
+                    1,
+                    c.word_count,
+                    c.weight.unwrap_or(i32::MAX),
+                    c.path_idx,
+                    c.rank_in_batch,
+                    0,
+                )
+            }
+        } else {
+            // Partial-coverage prefixes: longest consumed prefix first, then Apple LM weight.
+            (
+                3,
+                usize::MAX - c.consumed,
+                c.weight.unwrap_or(i32::MAX),
+                c.path_idx,
+                c.rank_in_batch,
+                0,
+            )
+        }
+    };
+
+    scored.sort_by_key(rank_key);
+
+    let mut out: Vec<(String, usize)> = Vec::with_capacity(72);
+    let mut top_preview: Option<String> = None;
+    for c in scored {
+        if !out.iter().any(|(w, _)| w == &c.surface) {
+            if top_preview.is_none() {
+                let mut preview = c.analysis.trim_matches('\'').to_string();
+                if covered < normalized.len() && c.consumed < raw_offset(normalized.len()) {
+                    preview.push('\'');
+                    preview.push_str(&normalized[covered..]);
+                }
+                if !preview.is_empty() {
+                    top_preview = Some(preview);
+                }
+            }
+            out.push((c.surface, c.consumed));
+            if out.len() >= 72 {
+                break;
+            }
+        }
+    }
+
+    (out, top_preview)
+}
+
+fn lookup_t9_candidates_offline(
+    normalized: &str,
+    boundary_before: &[bool],
+    syllable_filter: Option<&str>,
+    raw_offset: &impl Fn(usize) -> usize,
+) -> Vec<(String, usize)> {
     let mut out: Vec<(String, usize)> = Vec::new();
     let mut push_unique = |word: String, consumed: usize| -> bool {
         if !out.iter().any(|(w, _)| w == &word) {
             out.push((word, consumed));
         }
-        out.len() >= 28
+        out.len() >= 48
     };
 
     let idx = ime_index();
@@ -1295,7 +2022,7 @@ pub fn lookup_t9_candidates(
         if !matches_filter(p.py) {
             continue;
         }
-        if p.t9 == normalized && !crosses_boundary(&boundary_before, 0, normalized.len()) {
+        if p.t9 == normalized && !crosses_boundary(boundary_before, 0, normalized.len()) {
             let consumed = raw_offset(normalized.len());
             for &word in &p.words {
                 if push_unique(word.to_string(), consumed) {
@@ -1305,8 +2032,39 @@ pub fn lookup_t9_candidates(
         }
     }
 
-    // 2. Continuous multi-word sentence composition (连打, e.g. 64944326 -> "你知道")
-    let (covered, hyps) = compose_sentences(&normalized, &boundary_before, true, syllable_filter);
+    let has_exact_syllable = !crosses_boundary(boundary_before, 0, normalized.len())
+        && idx.syllables.iter().any(|s| {
+            if let Some(filter) = syllable_filter
+                && s.syl != filter
+            {
+                return false;
+            }
+            s.t9 == normalized
+        });
+
+    // 2. When input is an exact single syllable (e.g. `5426` -> jian/jiao/lian),
+    // rank exact single-syllable characters BEFORE multi-syllable composition so
+    // nonsense 2-char splits (like ji+an) never hijack single syllables.
+    if has_exact_syllable {
+        for s in &idx.syllables {
+            if let Some(filter) = syllable_filter
+                && s.syl != filter
+            {
+                continue;
+            }
+            if s.t9 == normalized {
+                let consumed = raw_offset(normalized.len());
+                for (i, ch) in s.chars.char_indices() {
+                    if push_unique(s.chars[i..i + ch.len_utf8()].to_string(), consumed) {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Continuous multi-word sentence composition (连打, e.g. 64944326 -> "你知道")
+    let (covered, hyps) = compose_sentences(normalized, boundary_before, true, syllable_filter);
     if covered > 0 {
         let consumed = raw_offset(covered);
         for hyp in hyps {
@@ -1316,24 +2074,26 @@ pub fn lookup_t9_candidates(
         }
     }
 
-    // 3. Exact full-buffer syllable matches (already frequency-sorted!)
-    for s in &idx.syllables {
-        if let Some(filter) = syllable_filter
-            && s.syl != filter
-        {
-            continue;
-        }
-        if s.t9 == normalized && !crosses_boundary(&boundary_before, 0, normalized.len()) {
-            let consumed = raw_offset(normalized.len());
-            for (i, ch) in s.chars.char_indices() {
-                if push_unique(s.chars[i..i + ch.len_utf8()].to_string(), consumed) {
-                    return out;
+    // 4. Exact full-buffer syllable matches (if not already emitted above)
+    if !has_exact_syllable {
+        for s in &idx.syllables {
+            if let Some(filter) = syllable_filter
+                && s.syl != filter
+            {
+                continue;
+            }
+            if s.t9 == normalized && !crosses_boundary(boundary_before, 0, normalized.len()) {
+                let consumed = raw_offset(normalized.len());
+                for (i, ch) in s.chars.char_indices() {
+                    if push_unique(s.chars[i..i + ch.len_utf8()].to_string(), consumed) {
+                        return out;
+                    }
                 }
             }
         }
     }
 
-    // 4. Longest-prefix phrase matches (for picking just the first word of a longer sentence)
+    // 5. Longest-prefix phrase matches (for picking just the first word of a longer sentence)
     let mut prefix_phrases: Vec<(usize, &PhraseEntry)> = Vec::new();
     for p in &idx.phrases {
         if !matches_filter(p.py) {
@@ -1342,7 +2102,7 @@ pub fn lookup_t9_candidates(
         if p.t9.len() >= 2
             && p.t9.len() < normalized.len()
             && normalized.starts_with(&p.t9)
-            && !crosses_boundary(&boundary_before, 0, p.t9.len())
+            && !crosses_boundary(boundary_before, 0, p.t9.len())
         {
             prefix_phrases.push((p.t9.len(), p));
         }
@@ -1357,7 +2117,7 @@ pub fn lookup_t9_candidates(
         }
     }
 
-    // 5. Frequency-ranked leading syllable characters (so `64` -> 你, 拟, 密, 米...)
+    // 6. Frequency-ranked leading syllable characters (so `64` -> 你, 拟, 密, 米...)
     let mut prefix_syllables: Vec<(i32, usize, &SyllableEntry)> = Vec::new();
     for s in &idx.syllables {
         if let Some(filter) = syllable_filter
@@ -1368,7 +2128,7 @@ pub fn lookup_t9_candidates(
         if !s.t9.is_empty()
             && s.t9.len() < normalized.len()
             && normalized.starts_with(&s.t9)
-            && !crosses_boundary(&boundary_before, 0, s.t9.len())
+            && !crosses_boundary(boundary_before, 0, s.t9.len())
         {
             prefix_syllables.push((s.freq_score, s.t9.len(), s));
         }
@@ -1383,13 +2143,13 @@ pub fn lookup_t9_candidates(
         }
     }
 
-    // 6. Prefix-completion phrase matches (user is mid-word)
+    // 7. Prefix-completion phrase matches (user is mid-word)
     if normalized.len() >= 2 {
         for p in &idx.phrases {
             if !matches_filter(p.py) {
                 continue;
             }
-            if p.t9.len() > normalized.len() && p.t9.starts_with(&normalized) {
+            if p.t9.len() > normalized.len() && p.t9.starts_with(normalized) {
                 let consumed = raw_offset(normalized.len());
                 for &word in &p.words {
                     if push_unique(word.to_string(), consumed) {
@@ -1400,14 +2160,14 @@ pub fn lookup_t9_candidates(
         }
     }
 
-    // 7. Prefix-completion syllable matches
+    // 8. Prefix-completion syllable matches
     for s in &idx.syllables {
         if let Some(filter) = syllable_filter
             && s.syl != filter
         {
             continue;
         }
-        if s.t9.len() > normalized.len() && s.t9.starts_with(&normalized) {
+        if s.t9.len() > normalized.len() && s.t9.starts_with(normalized) {
             let consumed = raw_offset(normalized.len());
             for (i, ch) in s.chars.char_indices().take(4) {
                 if push_unique(s.chars[i..i + ch.len_utf8()].to_string(), consumed) {
@@ -1420,8 +2180,9 @@ pub fn lookup_t9_candidates(
     out
 }
 
-/// Looks up offline Chinese Pinyin candidates for `raw_pinyin` (26-key),
-/// supporting full continuous multi-word sentence typing (连打) + phrase + single-char fallback.
+/// Looks up Chinese Pinyin candidates for `raw_pinyin` (26-key).
+/// Uses macOS native `libmecabra.dylib` when available (full Apple lexicon, sentence conversion,
+/// and Jianpin), falling back to the offline engine otherwise.
 pub fn lookup_pinyin_candidates(raw_pinyin: &str) -> Vec<(String, usize)> {
     let (normalized, boundary_before, raw_end_after) =
         extract_clean_and_boundaries(raw_pinyin, false);
@@ -1440,19 +2201,51 @@ pub fn lookup_pinyin_candidates(raw_pinyin: &str) -> Vec<(String, usize)> {
         }
     };
 
+    if let Some(mac_cands) = macos_ime::analyze_pinyin(raw_pinyin, 72)
+        && !mac_cands.is_empty()
+    {
+        let mut out: Vec<(String, usize)> = Vec::with_capacity(mac_cands.len());
+        for c in mac_cands {
+            let anal_alpha = c
+                .analysis
+                .chars()
+                .filter(|ch| ch.is_ascii_alphabetic())
+                .count();
+            let consumed = if anal_alpha == 0 || anal_alpha >= normalized.len() {
+                raw_offset(normalized.len())
+            } else {
+                raw_offset(anal_alpha)
+            };
+            if !out.iter().any(|(w, _)| w == &c.surface) {
+                out.push((c.surface, consumed));
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    lookup_pinyin_candidates_offline(&normalized, &boundary_before, &raw_offset)
+}
+
+fn lookup_pinyin_candidates_offline(
+    normalized: &str,
+    boundary_before: &[bool],
+    raw_offset: &impl Fn(usize) -> usize,
+) -> Vec<(String, usize)> {
     let mut out: Vec<(String, usize)> = Vec::new();
     let mut push_unique = |word: String, consumed: usize| -> bool {
         if !out.iter().any(|(w, _)| w == &word) {
             out.push((word, consumed));
         }
-        out.len() >= 28
+        out.len() >= 48
     };
 
     let idx = ime_index();
 
     // 1. Exact full-buffer phrase matches
     for p in &idx.phrases {
-        if p.py == normalized && !crosses_boundary(&boundary_before, 0, normalized.len()) {
+        if p.py == normalized && !crosses_boundary(boundary_before, 0, normalized.len()) {
             let consumed = raw_offset(normalized.len());
             for &word in &p.words {
                 if push_unique(word.to_string(), consumed) {
@@ -1462,8 +2255,26 @@ pub fn lookup_pinyin_candidates(raw_pinyin: &str) -> Vec<(String, usize)> {
         }
     }
 
-    // 2. Continuous multi-word sentence composition (连打)
-    let (covered, hyps) = compose_sentences(&normalized, &boundary_before, false, None);
+    let has_exact_syllable = !crosses_boundary(boundary_before, 0, normalized.len())
+        && idx.syllables.iter().any(|s| s.syl == normalized);
+
+    // 2. Exact full-buffer single-syllable matches BEFORE composition so e.g. `kuai` -> 快
+    // instead of `ku+ai` -> 库爱!
+    if has_exact_syllable {
+        for s in &idx.syllables {
+            if s.syl == normalized {
+                let consumed = raw_offset(normalized.len());
+                for (i, ch) in s.chars.char_indices() {
+                    if push_unique(s.chars[i..i + ch.len_utf8()].to_string(), consumed) {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Continuous multi-word sentence composition (连打)
+    let (covered, hyps) = compose_sentences(normalized, boundary_before, false, None);
     if covered > 0 {
         let consumed = raw_offset(covered);
         for hyp in hyps {
@@ -1473,22 +2284,10 @@ pub fn lookup_pinyin_candidates(raw_pinyin: &str) -> Vec<(String, usize)> {
         }
     }
 
-    // 3. Exact full-buffer single-syllable matches
-    for s in &idx.syllables {
-        if s.syl == normalized && !crosses_boundary(&boundary_before, 0, normalized.len()) {
-            let consumed = raw_offset(normalized.len());
-            for (i, ch) in s.chars.char_indices() {
-                if push_unique(s.chars[i..i + ch.len_utf8()].to_string(), consumed) {
-                    return out;
-                }
-            }
-        }
-    }
-
     // 4. Prefix matches on phrases (e.g. "nih" -> "你好")
     if normalized.len() >= 2 {
         for p in &idx.phrases {
-            if p.py.starts_with(normalized.as_str()) && p.py != normalized {
+            if p.py.starts_with(normalized) && p.py != normalized {
                 let consumed = raw_offset(normalized.len());
                 for &word in &p.words {
                     if push_unique(word.to_string(), consumed) {
@@ -1502,7 +2301,7 @@ pub fn lookup_pinyin_candidates(raw_pinyin: &str) -> Vec<(String, usize)> {
     // 5. Longest leading phrase/syllable match
     let max_prefix = normalized.len().saturating_sub(1);
     for len in (1..=max_prefix).rev() {
-        if crosses_boundary(&boundary_before, 0, len) {
+        if crosses_boundary(boundary_before, 0, len) {
             continue;
         }
         let prefix = &normalized[..len];
@@ -1535,7 +2334,7 @@ pub fn lookup_pinyin_candidates(raw_pinyin: &str) -> Vec<(String, usize)> {
 
     // 6. Prefix matches on single syllables
     for s in &idx.syllables {
-        if s.syl.starts_with(normalized.as_str()) && s.syl != normalized {
+        if s.syl.starts_with(normalized) && s.syl != normalized {
             let consumed = raw_offset(normalized.len());
             for (i, ch) in s.chars.char_indices().take(4) {
                 if push_unique(s.chars[i..i + ch.len_utf8()].to_string(), consumed) {
@@ -2256,16 +3055,14 @@ mod tests {
             Some(("你好", 5))
         );
 
-        // User's exact screenshot test: 64944326 (ni + zhidao) -> "你知道" consuming all 8 digits!
+        // User's exact screenshot test: 64944326 (ni + zhi + dao) -> "你知道" consuming all 8 digits!
         let nizhidao = lookup_t9_candidates("64944326", None);
         assert_eq!(
             nizhidao.first().map(|(w, len)| (w.as_str(), *len)),
             Some(("你知道", 8))
         );
-        assert_eq!(
-            format_t9_pinyin_preview("64944326", None).as_deref(),
-            Some("ni'zhidao")
-        );
+        let preview = format_t9_pinyin_preview("64944326", None).unwrap_or_default();
+        assert_eq!(preview.replace('\'', ""), "nizhidao");
 
         // Continuous multi-phrase typing: "6442694838" (nihao + xiufu) -> "你好修复"
         let combo = lookup_t9_candidates("6442694838", None);
@@ -2290,5 +3087,437 @@ mod tests {
         let committed = ime.apply_candidate("你好", 5);
         assert_eq!(committed, "你好");
         assert_eq!(ime.t9_digits, "94838");
+    }
+
+    #[test]
+    fn offline_fallback_prefers_exact_single_syllable_over_nonsense_split() {
+        let identity = |n: usize| n;
+        let kuai = lookup_pinyin_candidates_offline("kuai", &[false; 4], &identity);
+        assert_eq!(kuai.first().map(|(w, l)| (w.as_str(), *l)), Some(("快", 4)));
+
+        let dian = lookup_pinyin_candidates_offline("dian", &[false; 4], &identity);
+        assert_eq!(dian.first().map(|(w, l)| (w.as_str(), *l)), Some(("点", 4)));
+
+        let guan = lookup_pinyin_candidates_offline("guan", &[false; 4], &identity);
+        assert_eq!(guan.first().map(|(w, l)| (w.as_str(), *l)), Some(("关", 4)));
+    }
+
+    #[test]
+    fn user_freq_boost_and_cache_invalidation_work() {
+        let mut ime = MobileImeState {
+            layout: ImeLayout::Chinese26,
+            pinyin: "kuai".to_string(),
+            ..Default::default()
+        };
+        let initial = ime.candidates_cached().to_vec();
+        assert!(!initial.is_empty());
+        // Pick "块" once; next time "kuai" is typed it should be boosted to #1
+        let committed = ime.apply_candidate("块", 4);
+        assert_eq!(committed, "块");
+        assert!(ime.pinyin.is_empty());
+        assert!(!ime.candidates_expanded);
+
+        ime.pinyin = "kuai".to_string();
+        let boosted = ime.candidates_cached();
+        assert_eq!(boosted.first().map(|(w, _)| w.as_str()), Some("块"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_mecabra_handles_sentences_jianpin_and_t9() {
+        assert!(
+            super::macos_ime::is_available(),
+            "macOS libmecabra should load cleanly"
+        );
+
+        // Full sentences (26-key)
+        let s1 = lookup_pinyin_candidates("bangwojianchayixia");
+        assert_eq!(s1.first().map(|(w, _)| w.as_str()), Some("帮我检查一下"));
+
+        let s2 = lookup_pinyin_candidates("woxiangyongshenme");
+        assert!(
+            s2.first().map(|(w, _)| w.starts_with("我想用")).unwrap_or(false),
+            "expected sentence starting with 我想用, got: {:?}",
+            &s2[..s2.len().min(5)]
+        );
+
+        // Exact single syllables (no ku+ai mis-splitting)
+        let kuai = lookup_pinyin_candidates("kuai");
+        assert_eq!(kuai.first().map(|(w, _)| w.as_str()), Some("快"));
+
+        // Jianpin (initials)
+        let nh = lookup_pinyin_candidates("nh");
+        assert!(nh.iter().take(5).any(|(w, _)| w == "你好"));
+        let srf = lookup_pinyin_candidates("srf");
+        assert!(srf.iter().take(5).any(|(w, _)| w == "输入法"));
+
+        // 9-key T9 + Mecabra common single syllables & multi-char words
+        let t9_jian = lookup_t9_candidates("5426", None);
+        assert!(
+            t9_jian.iter().take(8).any(|(w, _)| w == "见" || w == "建" || w == "件"),
+            "5426 should surface jian characters, got: {:?}",
+            &t9_jian[..t9_jian.len().min(8)]
+        );
+        let t9_dian = lookup_t9_candidates("3426", None);
+        assert!(
+            t9_dian.iter().take(8).any(|(w, _)| w == "点" || w == "电"),
+            "3426 should surface dian characters, got: {:?}",
+            &t9_dian[..t9_dian.len().min(8)]
+        );
+        let t9_srf = lookup_t9_candidates("7487832", None);
+        assert!(
+            t9_srf.iter().take(5).any(|(w, _)| w == "输入法"),
+            "7487832 (shurufa) should surface 输入法, got: {:?}",
+            &t9_srf[..t9_srf.len().min(5)]
+        );
+    }
+
+    #[test]
+    fn case1_apostrophe_disambiguation_and_partial_commit() {
+        // xi'an should disambiguate to 西安 (not 先)
+        let xian_split = lookup_pinyin_candidates("xi'an");
+        assert_eq!(
+            xian_split.first().map(|(w, l)| (w.as_str(), *l)),
+            Some(("西安", 5))
+        );
+
+        // Partial commit on apostrophe-separated 26-key buffer must not leave leading `'`
+        let mut ime26 = MobileImeState {
+            layout: ImeLayout::Chinese26,
+            pinyin: "ni'hao'shi'jie".to_string(),
+            ..Default::default()
+        };
+        let cands26 = ime26.candidates_cached().to_vec();
+        assert_eq!(
+            cands26.first().map(|(w, l)| (w.as_str(), *l)),
+            Some(("你好世界", 14))
+        );
+        // Simulate committing just the first two syllables ("ni'hao", 6 bytes)
+        ime26.apply_candidate("你好", 6);
+        assert!(
+            !ime26.pinyin.starts_with('\''),
+            "remaining 26-key buffer should not start with apostrophe, got: {:?}",
+            ime26.pinyin
+        );
+        assert_eq!(ime26.pinyin, "shi'jie");
+
+        // Partial commit on apostrophe-separated 9-key buffer must not leave leading `'`
+        let mut ime9 = MobileImeState {
+            layout: ImeLayout::Chinese9,
+            t9_digits: "64'426".to_string(),
+            ..Default::default()
+        };
+        ime9.apply_candidate("你", 2);
+        assert!(
+            !ime9.t9_digits.starts_with('\''),
+            "remaining T9 buffer should not start with apostrophe, got: {:?}",
+            ime9.t9_digits
+        );
+        assert_eq!(ime9.t9_digits, "426");
+    }
+
+    #[test]
+    fn case2_t9_mid_syllable_and_edge_inputs() {
+        // Mid-syllable prefixes while typing continuously
+        for prefix in ["6", "64", "649", "6494", "7487", "74878"] {
+            let cands = lookup_t9_candidates(prefix, None);
+            assert!(
+                !cands.is_empty(),
+                "mid-syllable T9 prefix {prefix} should still return candidates"
+            );
+            for (_, consumed) in &cands {
+                assert!(
+                    *consumed > 0 && *consumed <= prefix.len(),
+                    "invalid consumed length {consumed} for prefix {prefix}"
+                );
+            }
+        }
+
+        // Edge inputs: empty, apostrophes only, invalid digits
+        assert!(lookup_t9_candidates("", None).is_empty());
+        assert!(lookup_t9_candidates("'''", None).is_empty());
+        assert!(lookup_t9_candidates("01", None).is_empty());
+        let noisy = lookup_t9_candidates("64''426", None);
+        assert_eq!(
+            noisy.first().map(|(w, l)| (w.as_str(), *l)),
+            Some(("你好", 7))
+        );
+    }
+
+    #[test]
+    fn case3_t9_syllable_filter_focuses_candidates_and_updates_cache() {
+        let mut ime = MobileImeState {
+            layout: ImeLayout::Chinese9,
+            t9_digits: "5426".to_string(),
+            ..Default::default()
+        };
+        let unfiltered = ime.candidates_cached().to_vec();
+        assert!(!unfiltered.is_empty());
+
+        // Lock syllable filter to "lian" -> cache must invalidate and return lian chars (连/联/脸/练)
+        ime.t9_syllable_filter = Some("lian");
+        let lian_cands = ime.candidates_cached().to_vec();
+        assert!(
+            lian_cands
+                .iter()
+                .take(5)
+                .any(|(w, _)| matches!(w.as_str(), "连" | "联" | "脸" | "练" | "恋")),
+            "filter Some(\"lian\") on 5426 should surface lian chars, got: {:?}",
+            &lian_cands[..lian_cands.len().min(6)]
+        );
+        assert_eq!(ime.composing_preview_cached(), "lian");
+
+        // Switch filter to "jiao" -> cache must invalidate again
+        ime.t9_syllable_filter = Some("jiao");
+        let jiao_cands = ime.candidates_cached().to_vec();
+        assert!(
+            jiao_cands
+                .iter()
+                .take(5)
+                .any(|(w, _)| matches!(w.as_str(), "叫" | "教" | "交" | "角" | "脚" | "较")),
+            "filter Some(\"jiao\") on 5426 should surface jiao chars, got: {:?}",
+            &jiao_cands[..jiao_cands.len().min(6)]
+        );
+    }
+
+    #[test]
+    fn case4_flush_raw_pinyin_respects_user_freq_and_resets_state() {
+        let mut ime = MobileImeState {
+            layout: ImeLayout::Chinese9,
+            t9_digits: "3426".to_string(),
+            candidates_expanded: true,
+            ..Default::default()
+        };
+        // Boost "店" for 3426
+        ime.apply_candidate("店", 4);
+        assert!(!ime.candidates_expanded);
+
+        // Type 3426 again and flush directly (e.g. tapping Send while composing)
+        ime.t9_digits = "3426".to_string();
+        ime.candidates_expanded = true;
+        let flushed = ime.flush_raw_pinyin();
+        assert_eq!(flushed.as_deref(), Some("店"));
+        assert!(!ime.is_composing());
+        assert!(!ime.candidates_expanded);
+    }
+
+    #[test]
+    fn case5_is_composing_and_layout_switch_cache_isolation() {
+        let mut ime = MobileImeState::default();
+        assert_eq!(ime.layout, ImeLayout::Chinese9);
+        assert!(!ime.is_composing());
+
+        ime.t9_digits = "64426".to_string();
+        assert!(ime.is_composing());
+        assert_eq!(
+            ime.candidates_cached().first().map(|(w, _)| w.as_str()),
+            Some("你好")
+        );
+
+        // Switching layout to English must report not composing and empty candidates
+        ime.layout = ImeLayout::English;
+        assert!(!ime.is_composing());
+        assert!(ime.candidates_cached().is_empty());
+
+        // Switching to Chinese26 with pinyin buffer works independently
+        ime.layout = ImeLayout::Chinese26;
+        ime.pinyin = "xiufu".to_string();
+        assert!(ime.is_composing());
+        assert_eq!(
+            ime.candidates_cached().first().map(|(w, _)| w.as_str()),
+            Some("修复")
+        );
+    }
+
+    #[test]
+    fn case6_preview_truncation_handles_multibyte_utf8_safely() {
+        // Test multiple lengths around 14 bytes/chars so the slice boundary would have
+        // landed inside the 2-byte UTF-8 `·` character with naive byte slicing.
+        for len in 10..=15 {
+            let mut ime = MobileImeState {
+                layout: ImeLayout::Chinese9,
+                t9_digits: "0".repeat(len),
+                t9_syllable_filter: Some("zh"),
+                ..Default::default()
+            };
+            let preview = ime.composing_preview_cached().to_string();
+            assert!(
+                preview.contains('·'),
+                "expected middle-dot preview, got {preview:?}"
+            );
+            let truncated = format_compact_preview(&preview);
+            assert!(truncated.chars().count() <= 14);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn case7_t9_high_frequency_words_ranked_by_macos_lm_weight() {
+        let cases: &[(&str, &str)] = &[
+            ("78486", "如果"),    // ru'guo beats qu'guo (去过)
+            ("42674624", "高频词"), // gao'pin'ci beats hao'pin'ci (好频次)
+            ("744468", "时候"),   // shi'hou beats shi'gou (是够)
+            ("968482", "优化"),   // you'hua beats you'gua (又挂)
+            ("5394", "可以"),     // ke'yi beats le'yi (乐意)
+            ("96636", "我们"),    // wo'men beats yo'men
+            ("634968", "没有"),   // mei'you
+            ("28744", "不是"),    // bu'shi
+            ("93663", "怎么"),    // zen'me
+            ("93684", "问题"),    // wen'ti
+            ("746854", "手机"),   // shou'ji
+            ("7487832", "输入法"), // shu'ru'fa
+            ("32462", "代码"),    // dai'ma
+            ("58333", "觉得"),    // jue'de
+            ("5468426", "今天"),  // jin'tian
+            ("946934", "因为"),   // yin'wei
+            ("64944326", "你知道"), // ni'zhi'dao
+            ("64", "你"),         // ni beats mi
+            ("96", "我"),         // wo beats yo
+            ("3426", "点"),       // dian beats di'an
+        ];
+        for &(digits, expected) in cases {
+            let cands = lookup_t9_candidates(digits, None);
+            let top1 = cands.first().map(|(w, _)| w.as_str());
+            assert_eq!(
+                top1,
+                Some(expected),
+                "T9 {digits} expected #1={expected}, got top 5: {:?}",
+                &cands[..cands.len().min(5)]
+            );
+        }
+
+        // Verify preview syncs with the winning candidate's real Pinyin analysis (ru'guo, not qu'guo)
+        let mut ime = MobileImeState {
+            layout: ImeLayout::Chinese9,
+            t9_digits: "78486".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            ime.candidates_cached().first().map(|(w, _)| w.as_str()),
+            Some("如果")
+        );
+        assert_eq!(ime.composing_preview_cached(), "ru'guo");
+    }
+
+    #[test]
+    fn case8_long_press_backspace_rapidly_deletes_text() {
+        let ctx = egui::Context::default();
+        let mut ime = MobileImeState {
+            layout: ImeLayout::Chinese9,
+            t9_digits: "64".to_string(),
+            ..Default::default()
+        };
+        let mut committed = String::from("你好世界测试删除");
+
+        let run_frame = |ime: &mut MobileImeState,
+                         committed: &mut String,
+                         time: f64,
+                         pointer_events: Vec<egui::Event>|
+         -> egui::Rect {
+            let mut btn_rect = egui::Rect::NOTHING;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    vec2(200.0, 120.0),
+                )),
+                time: Some(time),
+                events: pointer_events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let mut events = Vec::new();
+                    let start_pos = ui.cursor().min;
+                    handle_backspace_button(ui, vec2(60.0, 44.0), ime, &mut events);
+                    btn_rect = egui::Rect::from_min_size(start_pos, vec2(60.0, 44.0));
+                    for ev in events {
+                        if matches!(ev, ImeEvent::Backspace) {
+                            committed.pop();
+                        }
+                    }
+                });
+            });
+            out.textures_delta.clear();
+            btn_rect
+        };
+
+        // Frame 0: initial layout to locate the backspace button
+        let rect = run_frame(&mut ime, &mut committed, 0.0, vec![]);
+        let center = rect.center();
+
+        // Short tap: press at t=1.0, release at t=1.05 -> should pop ONLY 1 T9 digit ("64" -> "6")
+        run_frame(
+            &mut ime,
+            &mut committed,
+            1.0,
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(ime.t9_digits, "6");
+        assert_eq!(committed, "你好世界测试删除");
+
+        run_frame(
+            &mut ime,
+            &mut committed,
+            1.05,
+            vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        // Release must NOT trigger a second duplicate delete
+        assert_eq!(ime.t9_digits, "6");
+        assert_eq!(committed, "你好世界测试删除");
+
+        // Long press starting at t=2.0: immediate delete pops remaining "6", then rapid repeat deletes committed chars
+        run_frame(
+            &mut ime,
+            &mut committed,
+            2.0,
+            vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(ime.t9_digits.is_empty());
+        assert_eq!(committed, "你好世界测试删除");
+
+        // Hold across 2.05..2.95 in 50ms steps -> should rapidly delete committed text
+        let mut t = 2.05;
+        while t <= 2.95 {
+            run_frame(&mut ime, &mut committed, t, vec![]);
+            t += 0.05;
+        }
+        assert!(
+            committed.chars().count() <= 2,
+            "long-press backspace should have rapidly deleted most committed chars, remaining: {committed:?}"
+        );
+
+        // Release stops deleting immediately
+        let after_hold = committed.clone();
+        run_frame(
+            &mut ime,
+            &mut committed,
+            3.0,
+            vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        run_frame(&mut ime, &mut committed, 3.1, vec![]);
+        assert_eq!(committed, after_hold);
     }
 }

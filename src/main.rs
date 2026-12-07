@@ -1,13 +1,22 @@
 mod app;
 mod files;
 mod git;
-mod hook_bridge;
 mod model;
 mod terminal;
 mod theme;
 mod ui;
 
 use app::AgentConsoleApp;
+
+fn cleanup_legacy_mobile_approval_hook() {
+    if let Some(home) = std::env::var_os("HOME") {
+        let hook_path = std::path::PathBuf::from(home)
+            .join(".copilot")
+            .join("hooks")
+            .join("fun-copilot-mobile-approval.json");
+        let _ = std::fs::remove_file(hook_path);
+    }
+}
 
 fn cleanup_stale_clipboard_images() {
     let temp_dir = std::env::temp_dir();
@@ -34,6 +43,7 @@ fn cleanup_stale_clipboard_images() {
 }
 
 fn main() -> eframe::Result {
+    cleanup_legacy_mobile_approval_hook();
     cleanup_stale_clipboard_images();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
