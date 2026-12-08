@@ -34,8 +34,9 @@ enum Osc94Phase {
     OscEsc,
 }
 
-    #[cfg(test)]
 impl Osc94Scanner {
+    #[cfg(test)]
+    pub fn feed(&mut self, bytes: &[u8]) -> Option<Osc94State> {
         let mut exchange_busy = false;
         self.feed_with_exchange(bytes, &mut exchange_busy).0
     }
@@ -45,10 +46,9 @@ impl Osc94Scanner {
         bytes: &[u8],
         exchange_busy: &mut bool,
     ) -> (Option<Osc94State>, bool) {
-    pub fn feed(&mut self, bytes: &[u8]) -> Option<Osc94State> {
         const MAX_OSC_PAYLOAD: usize = 64;
-        let mut exchange_completed = false;
         let mut latest = None;
+        let mut exchange_completed = false;
 
         for &b in bytes {
             match self.phase {
@@ -70,8 +70,8 @@ impl Osc94Scanner {
                 Osc94Phase::OscPayload => {
                     if b == 0x07 {
                         if let Some(state) = parse_osc94_payload(&self.payload) {
-                            track_exchange_state(state, exchange_busy, &mut exchange_completed);
                             latest = Some(state);
+                            track_exchange_state(state, exchange_busy, &mut exchange_completed);
                         }
                         self.payload.clear();
                         self.phase = Osc94Phase::Ground;
@@ -84,8 +84,8 @@ impl Osc94Scanner {
                 Osc94Phase::OscEsc => {
                     if b == b'\\' {
                         if let Some(state) = parse_osc94_payload(&self.payload) {
-                            track_exchange_state(state, exchange_busy, &mut exchange_completed);
                             latest = Some(state);
+                            track_exchange_state(state, exchange_busy, &mut exchange_completed);
                         }
                         self.payload.clear();
                         self.phase = Osc94Phase::Ground;
@@ -118,10 +118,10 @@ fn track_exchange_state(
         *exchange_completed = true;
     }
 }
+
 fn is_clear_conversation_command(input: &str) -> bool {
     input.trim() == "/clear"
 }
-
 
 fn parse_osc94_payload(payload: &[u8]) -> Option<Osc94State> {
     let text = std::str::from_utf8(payload).ok()?;
@@ -291,6 +291,7 @@ pub fn detect_copilot_tui_from_lines(lines: &[String]) -> bool {
             || lower.contains("ctrl+t") && lower.contains("reasoning")
     })
 }
+
 pub fn detect_model_name_from_lines(lines: &[String]) -> Option<String> {
     lines.iter().rev().take(8).find_map(|line| {
         let parts: Vec<&str> = line.split('·').map(str::trim).collect();
@@ -379,7 +380,6 @@ impl InputLineTracker {
     }
 }
 
-
 pub struct TerminalSession {
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
@@ -400,13 +400,13 @@ pub struct TerminalSession {
     last_typing_at: Option<Instant>,
     last_output_at: Option<Instant>,
     active_since: Option<Instant>,
+    exit_status: Option<String>,
     exchange_busy: bool,
     exchange_completed: bool,
     input_tracker: InputLineTracker,
     pending_paste: Option<String>,
     last_submitted_input: Option<String>,
     conversation_reset_requested: bool,
-    exit_status: Option<String>,
 }
 
 impl TerminalSession {
@@ -494,13 +494,13 @@ impl TerminalSession {
             last_typing_at: None,
             last_output_at: None,
             active_since: None,
+            exit_status: None,
             exchange_busy: false,
             exchange_completed: false,
             input_tracker: InputLineTracker::default(),
             pending_paste: None,
             last_submitted_input: None,
             conversation_reset_requested: false,
-            exit_status: None,
         })
     }
 
@@ -543,9 +543,9 @@ impl TerminalSession {
                 .feed_with_exchange(&bytes, &mut self.exchange_busy);
             if let Some(state) = latest_state {
                 osc94_update = Some(state);
+            }
             if exchange_completed {
                 self.exchange_completed = true;
-            }
             }
             self.parser.process(&bytes);
             let cursor_pos = self.parser.screen().cursor_position();
@@ -798,6 +798,7 @@ impl TerminalSession {
         }
         out
     }
+
     pub fn current_model_name(&mut self) -> Option<String> {
         let saved_scrollback = self.parser.screen().scrollback();
         if saved_scrollback > 0 {
@@ -810,7 +811,6 @@ impl TerminalSession {
         }
         detect_model_name_from_lines(&lines)
     }
-
 
     /// Finds case-insensitive matches on the currently visible screen rows.
     /// Returns `(row, start_col, end_col_exclusive)` in 0-based grid columns.
@@ -949,6 +949,7 @@ impl TerminalSession {
     pub fn plain_contents(&self) -> String {
         self.parser.screen().contents()
     }
+
     pub fn take_last_submitted_input(&mut self) -> Option<String> {
         self.last_submitted_input.take()
     }
@@ -964,7 +965,6 @@ impl TerminalSession {
     pub fn clear_title_candidate(&mut self) {
         self.last_submitted_input = None;
     }
-
 
     pub fn cell(&self, row: u16, col: u16) -> Option<&vt100::Cell> {
         self.parser.screen().cell(row, col)
@@ -1547,12 +1547,13 @@ mod tests {
 
     use super::{
         InputLineTracker, Osc94Scanner, Osc94State, TerminalSession, build_copilot_launch_command,
-        detect_model_name_from_lines,
         build_selection_delete_bytes, detect_copilot_tui_from_lines,
+        detect_model_name_from_lines,
         detect_selecting_prompt_from_lines, encode_mouse_event, extract_terminal_query_responses,
         is_clear_conversation_command, terminal_cell_style, terminal_key_bytes,
     };
     use crate::model::SessionMode;
+
     #[test]
     fn input_line_tracker_captures_prompts_and_slash_clear() {
         let mut tracker = InputLineTracker::default();
@@ -1610,8 +1611,6 @@ mod tests {
             Some("Gemini 4 Neon")
         );
     }
-
-    #[test]
 
     #[test]
     fn detects_ask_user_unnumbered_selection_prompt_and_ignores_idle_prompt() {
