@@ -712,6 +712,7 @@ impl TerminalSession {
         Ok(())
     }
 
+    pub fn send(&mut self, bytes: &[u8]) -> Result<(), String> {
         if self.pending_paste.is_some() {
             if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
                 if let Some(input) = self.pending_paste.take() {
@@ -744,7 +745,6 @@ impl TerminalSession {
     }
 
     fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
-    pub fn send(&mut self, bytes: &[u8]) -> Result<(), String> {
         if self.parser.screen().scrollback() > 0 {
             self.parser.screen_mut().set_scrollback(0);
         }
