@@ -10,7 +10,8 @@ use egui::{
 use crate::files::ProjectFilesCache;
 use crate::git::ProjectGitCache;
 use crate::model::{
-    ActiveView, PanelLayout, Project, Session, SessionMode, WorkspaceState, WorkspaceStore,
+    ActiveView, PanelLayout, Project, Session, SessionMode, SessionTitleState, WorkspaceState,
+    WorkspaceStore,
 };
 use crate::terminal::TerminalSession;
 use crate::theme::{self, Icon};
@@ -47,6 +48,13 @@ impl AgentConsoleApp {
             .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from("."));
         let mut state = store.load(fallback_dir);
+        for project in &mut state.projects {
+            for session in &mut project.sessions {
+                if session.launch_copilot {
+                    session.reset_title_lifecycle();
+                }
+            }
+        }
         state.layout.clamp();
         theme::apply_theme(&cc.egui_ctx, state.theme);
         theme::set_mobile_mode(state.mobile_mode);
@@ -139,8 +147,11 @@ impl AgentConsoleApp {
 
         match TerminalSession::spawn(&project_dir) {
             Ok(mut term) => {
-                if session.launch_copilot {
-                    let _ = term.launch_copilot(session.mode, initial_prompt);
+                if session.launch_copilot
+                    && term.launch_copilot(session.mode, initial_prompt).is_ok()
+                    && initial_prompt.is_none()
+                {
+                    session.reset_title_lifecycle();
                 }
                 session.terminal = Some(term);
                 self.terminal_errors.remove(&(project_idx, session_idx));
@@ -347,9 +358,11 @@ impl AgentConsoleApp {
                     } else {
                         initial_prompt.lines().next().unwrap_or("新会话").to_string()
                     };
-                    project
-                        .sessions
-                        .push(Session::new(title, mode, auto_launch_copilot));
+                    let mut session = Session::new(title, mode, auto_launch_copilot);
+                    if !initial_prompt.trim().is_empty() {
+                        session.set_generated_title(&initial_prompt);
+                    }
+                    project.sessions.push(session);
                     let new_sess_idx = project.sessions.len() - 1;
                     project.collapsed = false;
                     project.active_session = new_sess_idx;
@@ -390,7 +403,7 @@ impl AgentConsoleApp {
                     .get_mut(project_idx)
                     .and_then(|p| p.sessions.get_mut(session_idx))
                 {
-                    s.title = title;
+                    s.set_manual_title(title);
                     self.save_workspace();
                 }
             }
@@ -446,10 +459,17 @@ impl AgentConsoleApp {
                     .and_then(|p| p.active_session_mut())
                 {
                     let mode = sess.mode;
-                    if let Some(term) = sess.terminal.as_mut() {
-                        let _ = term.launch_copilot(mode, None);
+                    let launched = if let Some(term) = sess.terminal.as_mut() {
+                        term.clear_title_candidate();
+                        term.launch_copilot(mode, None).is_ok()
+                    } else {
+                        false
+                    };
+                    if launched {
+                        sess.reset_title_lifecycle();
                     }
                 }
+                self.save_workspace();
             }
             TerminalAction::SendInterrupt => {
                 if let Some(term) = self
@@ -463,14 +483,18 @@ impl AgentConsoleApp {
                 }
             }
             TerminalAction::SendClear => {
-                if let Some(term) = self
+                if let Some(sess) = self
                     .state
                     .projects
                     .get_mut(active_proj_idx)
                     .and_then(|p| p.active_session_mut())
-                    .and_then(|s| s.terminal.as_mut())
                 {
-                    let _ = term.send(b"clear\r");
+                    sess.reset_title_lifecycle();
+                    if let Some(term) = sess.terminal.as_mut() {
+                        let _ = term.send(b"clear\r");
+                        term.clear_title_candidate();
+                    }
+                    self.save_workspace();
                 }
             }
             TerminalAction::CreateNewSession => {
@@ -1282,12 +1306,37 @@ impl eframe::App for AgentConsoleApp {
         // Drain PTY output for all active terminals so screen & status stay live
         let mut any_pty_output = false;
         let mut any_processing = false;
+        let mut title_changed = false;
         for project in &mut self.state.projects {
             for session in &mut project.sessions {
-                if let Some(term) = session.terminal.as_mut()
-                    && term.poll().unwrap_or(false)
-                {
-                    any_pty_output = true;
+                if let Some(term) = session.terminal.as_mut() {
+                    let previous_status = term.session_status();
+                    let pty_output = term.poll().unwrap_or(false);
+                    if pty_output {
+                        any_pty_output = true;
+                        if let Some(model_name) = term.current_model_name() {
+                            session.model_name = Some(model_name);
+                        }
+                    }
+                    let current_status = term.session_status();
+                    let title_reset = term.take_conversation_reset_requested();
+                    let exchange_completed = term.take_exchange_completed()
+                        || (matches!(
+                            previous_status,
+                            crate::model::SessionStatus::Processing
+                                | crate::model::SessionStatus::Selecting
+                        ) && current_status == crate::model::SessionStatus::Ready);
+                    if title_reset {
+                        term.clear_title_candidate();
+                        session.reset_title_lifecycle();
+                        title_changed = true;
+                    } else if exchange_completed
+                        && session.title_state == SessionTitleState::Pending
+                        && let Some(prompt) = term.take_last_submitted_input()
+                        && session.set_generated_title(&prompt)
+                    {
+                        title_changed = true;
+                    }
                 }
                 if matches!(
                     session.effective_status(),
@@ -1297,6 +1346,9 @@ impl eframe::App for AgentConsoleApp {
                     any_processing = true;
                 }
             }
+        }
+        if title_changed {
+            self.save_workspace();
         }
 
         // Drain background Git & Files task results so UI updates immediately without blocking

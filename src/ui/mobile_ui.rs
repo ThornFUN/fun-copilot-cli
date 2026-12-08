@@ -1367,6 +1367,35 @@ pub fn render_mobile_drawer(
                                                     fg,
                                                 ),
                                             );
+                                            if let Some(model_name) = session.model_name.as_deref() {
+                                                job.append(
+                                                    "\n",
+                                                    0.0,
+                                                    egui::TextFormat::simple(
+                                                        FontId::proportional(10.0),
+                                                        fg,
+                                                    ),
+                                                );
+                                                let model_font = FontId::proportional(10.0);
+                                                let model_label = theme::truncate_text_to_width(
+                                                    ui.painter(),
+                                                    model_name,
+                                                    model_font.clone(),
+                                                    (sess_w - RING_SIZE - 32.0).max(80.0),
+                                                );
+                                                job.append(
+                                                    &model_label,
+                                                    0.0,
+                                                    egui::TextFormat::simple(
+                                                        model_font,
+                                                        if is_active_sess {
+                                                            Color32::from_white_alpha(205)
+                                                        } else {
+                                                            theme::text_muted()
+                                                        },
+                                                    ),
+                                                );
+                                            }
                                             if ui
                                                 .add(
                                                     egui::Button::new(job)

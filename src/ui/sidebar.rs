@@ -543,7 +543,7 @@ fn render_session_row(
     );
     session_status::paint_status_ring(ui, ring_rect, status);
 
-    // Single-line ellipsized session title (NO mode pills, NO timestamp)
+    let has_model_name = session.model_name.is_some();
     let title_left = rect.left() + 10.0;
     let title_max_w = (ring_rect.left() - title_left - 8.0).max(24.0);
     let title_font = FontId::proportional(12.5);
@@ -554,7 +554,14 @@ fn render_session_row(
         title_max_w,
     );
     ui.painter().text(
-        egui::pos2(title_left, center_y),
+        egui::pos2(
+            title_left,
+            if has_model_name {
+                center_y - 6.5
+            } else {
+                center_y
+            },
+        ),
         Align2::LEFT_CENTER,
         display_title,
         title_font,
@@ -564,6 +571,40 @@ fn render_session_row(
             theme::text_secondary()
         },
     );
+
+    if let Some(model_name) = session.model_name.as_deref() {
+        let model_font = FontId::proportional(9.0);
+        let model_label = theme::truncate_text_to_width(
+            ui.painter(),
+            model_name,
+            model_font.clone(),
+            (title_max_w - 12.0).max(16.0),
+        );
+        let model_color = if is_active {
+            Color32::from_white_alpha(205)
+        } else {
+            theme::text_muted()
+        };
+        let galley = ui
+            .painter()
+            .layout_no_wrap(model_label, model_font, model_color);
+        let padding = vec2(5.0, 1.5);
+        let chip_rect = egui::Rect::from_min_size(
+            egui::pos2(title_left, center_y + 2.0),
+            galley.size() + padding * 2.0,
+        );
+        ui.painter().rect_filled(
+            chip_rect,
+            CornerRadius::same(5),
+            if is_active {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+            } else {
+                theme::bg_inset()
+            },
+        );
+        ui.painter()
+            .galley(chip_rect.min + padding, galley, model_color);
+    }
 
     if response.drag_started()
         && let Some(drag_slot) = active_drag

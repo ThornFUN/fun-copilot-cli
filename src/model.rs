@@ -52,6 +52,14 @@ pub enum SessionStatus {
     Selecting,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SessionTitleState {
+    Pending,
+    Generated,
+    #[default]
+    Manual,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Session {
     pub title: String,
@@ -63,6 +71,10 @@ pub struct Session {
     pub launch_copilot: bool,
     #[serde(default)]
     pub time: String,
+    #[serde(default)]
+    pub title_state: SessionTitleState,
+    #[serde(skip)]
+    pub model_name: Option<String>,
     #[serde(skip)]
     pub terminal: Option<TerminalSession>,
 }
@@ -75,8 +87,33 @@ impl Session {
             mode,
             launch_copilot,
             time: current_time_hm(),
+            title_state: SessionTitleState::Pending,
+            model_name: None,
             terminal: None,
         }
+    }
+
+    pub fn reset_title_lifecycle(&mut self) {
+        self.title = "新会话".to_string();
+        self.title_state = SessionTitleState::Pending;
+    }
+
+    pub fn set_manual_title(&mut self, title: String) {
+        self.title = title;
+        self.title_state = SessionTitleState::Manual;
+    }
+
+    pub fn set_generated_title(&mut self, input: &str) -> bool {
+        if self.title_state != SessionTitleState::Pending {
+            return false;
+        }
+        let title = summarize_title(input);
+        if title == "新会话" {
+            return false;
+        }
+        self.title = title;
+        self.title_state = SessionTitleState::Generated;
+        true
     }
 
     pub fn effective_status(&self) -> SessionStatus {
@@ -440,6 +477,42 @@ mod tests {
     #[test]
     fn summarizes_multiline_prompt_to_first_line() {
         assert_eq!(summarize_title("\n  重构项目结构\n第二行指令"), "重构项目结构");
+    }
+
+    #[test]
+    fn generated_title_is_one_shot_until_title_lifecycle_resets() {
+        let mut session = Session::new("会话 #1".to_string(), SessionMode::default(), true);
+        assert!(session.set_generated_title("整理登录流程\n更多说明"));
+        assert_eq!(session.title, "整理登录流程");
+        assert!(!session.set_generated_title("后续请求"));
+
+        session.set_manual_title("手动标题".to_string());
+        assert!(!session.set_generated_title("后续请求"));
+        assert_eq!(session.title, "手动标题");
+
+        session.reset_title_lifecycle();
+        assert_eq!(session.title, "新会话");
+        assert!(session.set_generated_title("新的对话"));
+        assert_eq!(session.title, "新的对话");
+    }
+
+    #[test]
+    fn older_workspace_sessions_default_to_manual_titles() {
+        let mut value = serde_json::to_value(WorkspaceState::default_with_dir(PathBuf::from(
+            "/tmp/legacy",
+        )))
+        .expect("workspace should serialize");
+        value["projects"][0]["sessions"][0]
+            .as_object_mut()
+            .expect("session should be an object")
+            .remove("title_state");
+
+        let loaded: WorkspaceState =
+            serde_json::from_value(value).expect("older workspace should deserialize");
+        assert_eq!(
+            loaded.projects[0].sessions[0].title_state,
+            super::SessionTitleState::Manual
+        );
     }
 
     #[test]
